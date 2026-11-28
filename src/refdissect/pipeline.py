@@ -60,6 +60,8 @@ LOUDER_DB = 10.0
 # separation's residue. Of 8 separated songs (2026-11-26) the 7 with a bass or an 808 read -9.9 to +9.1 dB and
 # one without read -53.3 dB (-56.9 dB by htdemucs_6s), where the reader had written 246 notes
 SILENT_BASS_DB = -30.0
+TUNING_SPREAD = 0.15  # semitones from the consensus a stem is named at (tuning.off_consensus); one case: 0.25
+MIN_DETECTED = 3  # a template that finds fewer of its own hits than this in the stem is dropped (drop_unfound)
 TIED_NCC = 0.002  # a band whose five best different sounds lie within this of each other tells none apart (_tied)
 
 
@@ -98,6 +100,36 @@ def _transcribe(bass: np.ndarray, drums: np.ndarray, cache: Path | None, log=pri
     out = json.loads(json.dumps(bass808.transcribe(bass, drums, log=both, **opts), default=float))
     keep(path, {"bass808": out, "log": lines}, log, "bass808")
     return out, None
+
+
+def off_consensus(tunings: dict[str, float], consensus: float, spread: float = TUNING_SPREAD) -> dict[str, float]:
+    """The stems tuned spread semitones or more from the consensus, as
+    {stem: cents from it}, on grid.tuning's circle (+0.48 and -0.48 are 4
+    cents apart). The consensus is the median, so one stem far off (1 Değil
+    3: a pad 25 cents over a bass and vocals at A440, the only song measured
+    for spread) leaves it alone: melodic reads that stem with its own
+    tuning, and the log names it."""
+    out = {}
+    for s, t in tunings.items():
+        d = (t - consensus + 0.5) % 1.0 - 0.5
+        if abs(d) >= spread:
+            out[s] = round(100 * d, 1)
+    return out
+
+
+def drop_unfound(templates: list[Template], events: dict[str, list[dict]], merged: dict | None = None,
+                 least: int = MIN_DETECTED) -> list[Template]:
+    """The templates that find fewer than least hits in the stem (their
+    events after count_once), unless another template is a view of them
+    (same_sound_as) or layers.explain merged them into another one, or one
+    into them (layers.merged: a merged template keeps no hits, and
+    live.sound_clean reads its share). On 1 Değil 3 one built from 5
+    residual onsets found 1 hit, was matched to a clap at NCC 0.72 and
+    would have been laid out as a pad of its own."""
+    merged = merged or {}
+    kept = {tp.same_sound_as for tp in templates if tp.same_sound_as}
+    kept |= set(merged) | {m["into"] for m in merged.values()}
+    return [tp for tp in templates if len(events.get(tp.name, [])) < least and tp.name not in kept]
 
 
 def silent_bass(stems_dir: Path, bass: np.ndarray, drums: np.ndarray) -> dict | None:
@@ -161,9 +193,21 @@ def analyze(stems_dir: str | Path, work: str | Path, bpm_range=(100.0, 180.0), l
                if (stems_dir / f"{s}.wav").is_file()}
     consensus = round(float(np.median(list(tunings.values()))), 2) + 0.0 if tunings else 0.0  # no -0.0
     log(f"tuning (semitones from A440): {tunings} -> {consensus:+.2f}")
+    far = off_consensus(tunings, consensus)
+    for stem, cents in far.items():
+        log(f"  warning: the {stem} stem is tuned {cents:+.0f} cents from the consensus; its notes are read "
+            f"with its own tuning")
     templates = discover(drums, grid)
     found = explain(drums, templates)
     events = count_once(found.events, templates, drums)
+    while unfound := drop_unfound(templates, events, found.info.get("merged")):
+        for tp in unfound:
+            log(f"  {tp.name} dropped: its template ({tp.hits} hits, {tp.band} band) finds "
+                f"{len(events.get(tp.name, []))} hits in the stem")
+        gone = {tp.name for tp in unfound}
+        templates = [tp for tp in templates if tp.name not in gone]
+        found = explain(drums, templates)
+        events = count_once(found.events, templates, drums)
     tdir = work / "templates"
     tdir.mkdir(parents=True, exist_ok=True)
     out_templates = {}
@@ -181,7 +225,13 @@ def analyze(stems_dir: str | Path, work: str | Path, bpm_range=(100.0, 180.0), l
                                   "members": tp.group.members if tp.group else []}
         layered = sum(e.get("source") == "layer" for e in events[tp.name])
         pitched = sum(bool(e.get("semitones")) for e in events[tp.name])
-        log(f"  {tp.name:8s} ({tp.band} band, looks like a {tp.role}) {tp.hits:3d} hits in the template, "
+        if tp.same_sound_as:
+            guess = f"a view of {tp.same_sound_as}"
+        elif det.ROLE_BAND.get(tp.role) == tp.band:
+            guess = f"looks like a {tp.role}"
+        else:
+            guess = f"its energy guesses {tp.role}; match decides"
+        log(f"  {tp.name:8s} ({tp.band} band, {guess}) {tp.hits:3d} hits in the template, "
             f"{len(events[tp.name]):3d} detected ({layered} under other sounds, {pitched} pitched)")
     for name, into in found.info.get("merged", {}).items():
         log(f"  {name} plays what {into['into']} plays ({into['offset_ms']:+.1f} ms): its hits are {into['into']}'s")
@@ -216,7 +266,7 @@ def analyze(stems_dir: str | Path, work: str | Path, bpm_range=(100.0, 180.0), l
     log("sections: " + ", ".join(f"{s['name']} {s['start_bar']}-{s['end_bar']}" for s in secs))
     analysis = {"source": {"stems": str(stems_dir), "duration_s": round(duration, 3)},
                 "grid": {**grid.to_dict(), **fit_info, "offsets_by_beat": offsets(drums, peaks_grid)},
-                "tuning": {"per_stem": tunings, "consensus": consensus,
+                "tuning": {"per_stem": tunings, "consensus": consensus, "off_consensus": far,
                            "a4_hz": round(440 * 2 ** (consensus / 12), 1),
                            "808": tuning_808, "808_agreement": agreement_808},
                 "templates": out_templates, "events": events, "layers": found.info, "loops": loop_layers,

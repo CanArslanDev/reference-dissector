@@ -190,3 +190,50 @@ def test_analyze_does_not_read_a_silent_bass_stem(stems, tmp_path, monkeypatch):
     assert a["notes_808"] == [] and a["source"]["silent_bass"]["loudest"] == "drums" and a["loops"] == []
     assert json.loads((tmp_path / "bass808.json").read_text())["template"] is None
     assert any(line.startswith("808: none.") for line in logs)
+
+
+def test_a_stem_far_from_the_tuning_consensus_is_named():
+    """1 Değil 3: the other stem (a pad) read +0.243 semitones over a bass
+    and vocals at A440; the median left it out without a word."""
+    tunings = {"bass": -0.012, "other": 0.243, "vocals": -0.036}
+    assert pipeline.off_consensus(tunings, -0.01) == {"other": 25.3}
+    assert pipeline.off_consensus({"bass": 0.05, "other": -0.05}, 0.0) == {}
+    assert pipeline.off_consensus({"a": 0.48, "b": -0.48, "c": 0.47}, 0.47) == {}  # 4 cents round the circle
+    assert pipeline.off_consensus({"a": -0.4, "b": 0.3}, 0.3) == {"a": 30.0}
+
+
+def test_a_template_that_finds_too_few_of_its_hits_is_dropped():
+    """1 Değil 3: sound_5, 5 residual hits in its template, found 1 of them."""
+    def tp(name, same=None):
+        return pipeline.Template(name, "hat", "low", np.zeros(8, np.float32), 5, same_sound_as=same)
+
+    hit = {"t": 1.0}
+    templates = [tp("sound_1"), tp("sound_2"), tp("sound_3"), tp("sound_4", same="sound_3")]
+    events = {"sound_1": [hit] * 40, "sound_2": [hit], "sound_3": [], "sound_4": [hit] * 3}
+    assert [t.name for t in pipeline.drop_unfound(templates, events)] == ["sound_2"]  # sound_3 has a view
+    merged = {"sound_2": {"into": "sound_1", "offset_ms": 0.0}}  # a merged template keeps no hits
+    assert pipeline.drop_unfound(templates, events, merged) == []
+    assert [t.name for t in pipeline.drop_unfound(templates, events, {"sound_5": {"into": "sound_2"}})] == []
+
+
+def test_analyze_drops_a_template_that_finds_too_few_hits(stems, tmp_path, monkeypatch):
+    """The drop runs in analyze() until nothing more goes, and explain runs again without it."""
+    real = pipeline.discover
+    calls = []
+
+    def with_a_stray(drums, grid):
+        out = real(drums, grid)
+        stray = pipeline.Template("sound_99", "hat", "hat", np.zeros_like(out[0].audio), 5, found="residual")
+        return out + [stray]
+
+    def counted(drums, templates, *a, **kw):
+        calls.append([t.name for t in templates])
+        return real_explain(drums, templates, *a, **kw)
+
+    real_explain = pipeline.explain
+    monkeypatch.setattr(pipeline, "discover", with_a_stray)
+    monkeypatch.setattr(pipeline, "explain", counted)
+    logs = []
+    a = pipeline.analyze(stems["dir"], tmp_path, log=logs.append, tracker=False)
+    assert "sound_99" not in a["templates"] and any("sound_99 dropped" in m for m in logs)
+    assert "sound_99" in calls[0] and "sound_99" not in calls[-1]
