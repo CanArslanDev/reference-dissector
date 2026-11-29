@@ -411,12 +411,18 @@ def _space(a):
 
 
 def _timbre(a):
+    from .timbre import SPLIT_HZ as SPLIT
     from .timbre import rank, reference
     ref = reference(a.work, a.stem, _bars(a.bars) if a.bars else None)
     p = ref["profile"]
     print(f"{a.stem}: read from the {ref['read_from']}, bars {ref['bars'][0]}-{ref['bars'][1]}: centroid "
           f"{p['centroid_hz']} Hz, roll-off {p['rolloff85_hz']} Hz, side/mid {p['side_mid_db']:+.1f} dB "
           f"(r {p['lr_r']}), contrast {p['dynamics_db']} dB")
+    split = p.get("width_split", {})
+    if split:
+        print("  width: " + ", ".join(f"{k} {v['hz'][0] if k == 'above' else v['hz'][1]} Hz side/mid "
+                                       f"{v['side_mid_db']:+.1f} dB (r {v['lr_r']:+.2f})" for k, v in split.items())
+              + "; per band " + ", ".join(f"{b} Hz {w:+.1f}" for b, w in p["width_db"].items()))
     if ref.get("warning"):
         print(f"  warning: {ref['warning']}")
     ref["candidates"] = rank(ref, a.candidates or [])
@@ -424,7 +430,9 @@ def _timbre(a):
         print("  no --candidates: render the reference's notes with each candidate sound and pass the files")
     for i, c in enumerate(ref["candidates"], 1):
         print(f"  {i}. {Path(c['file']).name}: distance {c['distance']} (tone {c['tone_rms_db']} dB, "
-              f"width {c['width_gap_db']:+.1f}, contrast {c['dynamics_gap_db']:+.1f})")
+              f"width {c['width_gap_db']:+.1f}"
+              + "".join(f", {k} {SPLIT} Hz {g:+.1f}" for k, g in c.get("width_split_gap_db", {}).items())
+              + f", contrast {c['dynamics_gap_db']:+.1f})")
         for line in c["advice"]:
             print(f"       {line}")
     out = Path(a.out) if a.out else Path(a.work) / f"timbre_{a.stem}.json"

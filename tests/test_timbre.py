@@ -1,4 +1,5 @@
 import json
+import re
 
 import numpy as np
 import pytest
@@ -139,7 +140,86 @@ def test_bars_given_are_kept_when_the_mix_is_missing(tmp_path):
     (tmp_path / "song.wav").unlink()
     ref = timbre.reference(work, "other", (1, 1))
     assert ref["read_from"] == "stem" and ref["bars"] == [1, 1]
-    assert ref["warning"].startswith("no mix found")
+    assert "not the other stem alone" in ref["warning"]
+
+
+def _split_width(x, low_side, high_side):
+    """x with its side set to `low_side` x mid below 1 kHz and `high_side` x mid above
+    (the side made from a delayed mid, so L and R decorrelate)."""
+    mid = x.mean(axis=1)
+    other = np.roll(mid, 331)
+    lo = ss.sosfiltfilt(ss.butter(4, 1000, "low", fs=SR, output="sos"), other)
+    side = low_side * lo + high_side * (other - lo)
+    return np.c_[mid + side, mid - side]
+
+
+def test_width_is_ranked_per_band():
+    """İÇERİYE's piano alone: side/mid +1.8 dB (r -0.21) below 1 kHz, +8.1 dB (r -0.74)
+    above. A render as wide overall but wide below 1 kHz and narrow above scored as
+    close as the right one on 8dda52d (one overall side/mid in the distance)."""
+    base = _piano_like(4.0, bright=1.5)
+    ref = timbre.profile(_split_width(base, 0.6, 2.5), SR)
+    assert ref["width_split"]["above"]["side_mid_db"] > ref["width_split"]["below"]["side_mid_db"] + 3
+    assert ref["width_split"]["above"]["lr_r"] < ref["width_split"]["below"]["lr_r"]
+    assert set(ref["lr_r_bands"]) == set(ref["width_db"])
+    right = timbre.profile(_split_width(base, 0.6, 2.5), SR)
+    # the side scaled down above 1 kHz and up below until the overall side/mid is the reference's
+    gain = 10 ** ((ref["side_mid_db"] - timbre.profile(_split_width(base, 1.0, 0.1), SR)["side_mid_db"]) / 20)
+    wrong_x = _split_width(base, gain, 0.1)
+    wrong = timbre.profile(wrong_x, SR)
+    assert abs(wrong["side_mid_db"] - ref["side_mid_db"]) < 0.5
+    near, far = timbre.compare(ref, right), timbre.compare(ref, wrong)
+    assert far["distance"] > near["distance"] + 3
+    assert far["width_split_gap_db"]["above"] < -6
+    assert any("above 1000 Hz" in a and "widen" in a for a in far["advice"])
+
+
+def test_bars_given_where_other_things_play_are_not_read_from_the_mix(tmp_path):
+    """8dda52d read --bars from the mix even where the drums played: on İÇERİYE
+    --bars 1-56 read side/mid -12.3 dB (the centred vocal and 808) and put the dry
+    Grand first."""
+    work = _work(tmp_path, np.concatenate([_piano_like(2.4, width=1.0)] * 3))
+    ref = timbre.reference(work, "other", (1, 3))  # bar 1 holds sound_1
+    assert ref["read_from"] == "stem" and "not the other stem alone" in ref["warning"]
+    assert ref["profile"]["reliable_hz"] == list(timbre.STEM_RELIABLE_HZ)
+    assert timbre.reference(work, "other", (2, 3))["read_from"] == "mix"
+
+
+def test_a_stem_read_ranks_only_its_reliable_bands():
+    """A stem over the whole song: İÇERİYE's `other` read +4..+12 dB at 2-6.3 kHz
+    and +7..+9 dB at 63-80 Hz over the piano alone; an EQ fitted to it is the stem-EQ
+    trap. With reliable_hz those bands neither count nor are advised on."""
+    ref = timbre.profile(_piano_like(bright=3.0, width=1.0), SR)
+    ref["reliable_hz"] = list(timbre.STEM_RELIABLE_HZ)
+    c = timbre.compare(ref, timbre.profile(_piano_like(bright=0.3, width=1.0, seed=1), SR))
+    assert c["tone_hz"] == [250, 1600]
+    named = [int(hz) for a in c["advice"] for m in re.findall(r" at (\d+)(?:-(\d+))? Hz", a) for hz in m if hz]
+    assert all(250 <= hz <= 1600 for hz in named)
+    full = timbre.compare({k: v for k, v in ref.items() if k != "reliable_hz"},
+                          timbre.profile(_piano_like(bright=0.3, width=1.0, seed=1), SR))
+    assert full["tone_rms_db"] > c["tone_rms_db"]
+
+
+def test_solo_bars_without_a_mix_are_read_from_every_stem_added_up(tmp_path):
+    """Demucs moved İÇERİYE's piano low end to `bass` and centre to `vocals`: where
+    the layer plays alone, all stems added up are the mix again."""
+    work = _work(tmp_path, np.concatenate([_piano_like(2.4, width=1.0)] * 3))
+    (tmp_path / "song.wav").unlink()
+    x = np.concatenate([_piano_like(2.4, width=1.0)] * 3)
+    sf.write(tmp_path / "stems" / "bass.wav", x * 0.5, SR)  # other.wav holds the other half
+    ref = timbre.reference(work, "other")
+    assert ref["read_from"] == "stems summed" and ref["bars"] == [2, 3]
+    assert "bass + other" in ref["warning"]
+    assert ref["profile"]["level_db"] == pytest.approx(timbre.profile(x[int(2.4 * SR):], SR)["level_db"], abs=0.2)
+
+
+def test_note_names_follow_live():
+    """Live names MIDI 60 C3; librosa's scientific names called it C4, and a name
+    read without its convention put İÇERİYE's notes an octave off."""
+    from refdissect.describe import live_note, note_name
+    assert live_note(60) == "C3" and live_note(68) == "G#3" and live_note(0) == "C-2"
+    assert note_name(261.63).startswith("C3 +0 cents (MIDI 60)")
+    assert note_name(32.70 * 2 ** (26 / 1200)).startswith("C0 +26 cents (MIDI 24)")
 
 
 def test_bad_bars_and_untracked_stems_are_clear_errors(tmp_path):
@@ -162,7 +242,7 @@ def test_profile_edge_cases_stay_finite():
     assert mono["side_mid_db"] == timbre.WIDTH_FLOOR_DB
     assert all(v == timbre.WIDTH_FLOOR_DB for v in mono["width_db"].values())
     low = timbre.profile(rng.standard_normal((8000, 2)), 8000)  # 8 kHz: the top band is cut at Nyquist
-    assert set(low["width_db"]) == {"60-200", "200-600", "600-2000", "2000-6000"}
+    assert set(low["width_db"]) == {"60-250", "250-1000", "1000-4000"}
     assert low["thirds_db"]["5000"] is None and low["thirds_db"]["2000"] is not None
     with pytest.raises(ValueError, match="too short"):
         timbre.profile(noise[:441], SR)

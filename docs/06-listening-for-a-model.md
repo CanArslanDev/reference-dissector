@@ -11,10 +11,10 @@ Claude reads text and looks at images. It does not take audio in. So the listeni
 ```
 reference: peak 1.7 ms, decay -6 dB 31 ms, -20 dB 47 ms, centroid 3678 Hz, noisiness 0.022
 candidate: peak 6.2 ms, decay -6 dB 25 ms, -20 dB 49 ms, centroid 3367 Hz, noisiness 0.029
-808: pitch C1 +26 cents (33.2 Hz), starts at 44 Hz; harmonics 2-6 [-36, -24, -35, -36, -51] dB
+808: pitch C0 +26 cents (MIDI 24) (33.2 Hz), starts at 44 Hz; harmonics 2-6 [-36, -24, -35, -36, -51] dB
 ```
 
-A number is only as good as how it was read. `describe` reads pitch with pYIN, which reads 14–27 cents sharp under 50 Hz. It still says C1 +26 cents for PIRAMIT's new 808 template, whose sustain settles at C1 +11.8 cents by QIFFT ([01](01-pipeline.md#808-notes-bass808transcribe)). The plan tunes the 808 from the QIFFT reading.
+A number is only as good as how it was read. `describe` reads pitch with pYIN, which reads 14–27 cents sharp under 50 Hz. It still says C0 +26 cents (MIDI 24; `describe` names notes as Live does, C3 = MIDI 60, so this is the C1 of scientific pitch) for PIRAMIT's new 808 template, whose sustain settles at C1 +11.8 cents by QIFFT ([01](01-pipeline.md#808-notes-bass808transcribe)). The plan tunes the 808 from the QIFFT reading.
 
 **Each number maps to a knob:**
 

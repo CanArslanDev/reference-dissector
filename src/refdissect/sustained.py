@@ -1,7 +1,8 @@
 """A sustained layer (a pad, a held synth) hidden under another part of a tonal stem.
 
 İÇERİYE (Khontkar, 2026, 100 BPM, C# minor): its `other` stem held a piano that
-never stops and, in bars 3-4, 13-20, 29-36 and 45-52, a held G#4 that goes up
+never stops and, in bars 3-4, 13-20, 29-36 and 45-52, a held G#4 (scientific
+pitch, MIDI 68; G#3 in Live, where C3 = MIDI 60) that goes up
 to A4 on beat 3 of every other bar. Basic Pitch's 794 notes mixed the two; the
 pad never showed as notes of its own, as it has almost no fundamental (its
 harmonics 5-12, 2-3 kHz, carry it) and the piano plays G# too. Read by eye it

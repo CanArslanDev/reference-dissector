@@ -36,9 +36,21 @@ def pitch_track(x: np.ndarray, fmin: float = 25, fmax: float = 400) -> np.ndarra
     return np.where(voiced, f0, np.nan)
 
 
+NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+
+
+def live_note(midi: int) -> str:
+    """A MIDI note as Live names it: C3 = MIDI 60 (one octave below the scientific C4)."""
+    return f"{NOTE_NAMES[midi % 12]}{midi // 12 - 2}"
+
+
 def note_name(hz: float) -> str:
+    """Live's name (C3 = MIDI 60), the cents off it and the MIDI number, e.g.
+    "C0 +26 cents (MIDI 24)": Live's octave is one below librosa's scientific
+    one (C1 there), and a name without its convention was read an octave off."""
     midi = float(librosa.hz_to_midi(hz))
-    return f"{librosa.midi_to_note(round(midi), unicode=False)} {100 * (midi - round(midi)):+.0f} cents"
+    m = round(midi)
+    return f"{live_note(m)} {100 * (midi - m):+.0f} cents (MIDI {m})"
 
 
 _FREQS = np.fft.rfftfreq(1 << 16, 1 / SR)

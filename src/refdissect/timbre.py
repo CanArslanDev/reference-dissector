@@ -14,13 +14,19 @@ against the outro the piano was then 5 to 12 dB too bright from 1 to 4 kHz, hear
 as "not as dark". So the layer is read from the mix wherever analyze() found it
 alone: no drum sound, no 808, and none of the other stems it follows per bar
 (other, piano, vocals; a bass stem counts through its 808 notes). From the stem
-only when it never is.
+only when it never is, and then only 250-1600 Hz is ranked: over İÇERİYE's
+whole song the stem read +4..+12 dB at 2-6.3 kHz against the piano alone.
 
 - `solo_spans`: runs of bars where one stem plays alone.
-- `profile`: 1/3-octave balance (re 200-800 Hz), centroid, roll-off, width per band,
-  and the contrast between hits (p90 - p10 of the 20 ms level).
-- `compare`: a candidate against the reference profile, a distance to rank by and
-  what to change, in words.
+- `profile`: 1/3-octave balance (re 200-800 Hz), centroid, roll-off, side/mid and
+  L/R r per band and below/above 1 kHz, and the contrast between hits (p90 - p10
+  of the 20 ms level).
+- `compare`: a candidate against the reference profile, a distance to rank by (tone,
+  width and r per band, contrast) and what to change, in words.
+
+No harmonic ratios: a candidate is a render of the reference's own notes, so its
+1/3-octave balance holds them, note for note; a ratio read on two notes at once
+(a dyad) mixes their series.
 """
 
 from __future__ import annotations
@@ -35,9 +41,15 @@ THIRDS = (63, 80, 100, 125, 160, 200, 250, 315, 400, 500, 630, 800, 1000, 1250, 
           5000, 6300)
 NORM_HZ = (200, 800)  # the spectrum is read relative to its mean here: levels and gains drop out
 TONE_HZ = (80, 5000)  # the bands that count in the distance
-WIDTH_BANDS = ((60, 200), (200, 600), (600, 2000), (2000, 6000))
+WIDTH_BANDS = ((60, 250), (250, 1000), (1000, 4000), (4000, 8000))
+SPLIT_HZ = 1000  # İÇERİYE's piano alone: side/mid +1.8 dB (r -0.21) below, +8.1 dB (r -0.74) above
 WIDTH_FLOOR_DB = -40.0  # side/mid of a mono render: below this it is mono, and -240 dB says no more
 TRACKED_STEMS = ("other", "piano", "vocals")  # the stems analyze() reads per bar (pipeline.analyze)
+STEM_NAMES = ("drums", "bass", "other", "vocals", "guitar", "piano")
+# A stem read over the whole song holds more than its instrument. İÇERİYE's `other` over bars 1-56 against its
+# piano alone (bars 57-60): 63-80 Hz +7..+9 dB and 100-200 Hz -2..-5 dB (808 and kick bleed, the piano's low end
+# in the bass stem), 2-6.3 kHz +4..+12 dB (the pad, hats); 250-1600 Hz within 3.6 dB; side/mid +1.5 dB wider.
+STEM_RELIABLE_HZ = (250, 1600)
 MIN_SECONDS = 0.1
 TONE_STEP_DB = 4.0  # a band this far off is named in the advice
 WIDTH_STEP_DB = 1.5
@@ -113,18 +125,26 @@ def profile(x: np.ndarray, sr: int) -> dict:
     f = np.fft.rfftfreq(len(mid), 1 / sr)
     centroid = float((f * p).sum() / (p.sum() + 1e-20))
     rolloff = float(f[np.searchsorted(np.cumsum(p), 0.85 * p.sum())])
-    width = {}
-    for lo, hi in WIDTH_BANDS:
+    width, corr, split = {}, {}, {}
+    top = WIDTH_BANDS[-1][1]
+    for name, (lo, hi) in [(None, b) for b in WIDTH_BANDS] + [("below", (WIDTH_BANDS[0][0], SPLIT_HZ)),
+                                                              ("above", (SPLIT_HZ, top))]:
         if lo >= sr / 2 * 0.99:
             continue
         sos = ss.butter(4, (lo, min(hi, sr / 2 * 0.99)), btype="band", fs=sr, output="sos")
-        width[f"{lo}-{hi}"] = _width(ss.sosfilt(sos, side), ss.sosfilt(sos, mid))
+        w = _width(ss.sosfilt(sos, side), ss.sosfilt(sos, mid))
+        r = round(_lr(ss.sosfilt(sos, x[:, 0]), ss.sosfilt(sos, x[:, 1])), 2)
+        if name:
+            split[name] = {"hz": [lo, hi], "side_mid_db": w, "lr_r": r}
+        else:
+            width[f"{lo}-{hi}"], corr[f"{lo}-{hi}"] = w, r
     hop = int(0.02 * sr)
     frames = mid[:len(mid) // hop * hop].reshape(-1, hop)
     env = 20 * np.log10(np.sqrt(np.mean(frames ** 2, axis=1)) + 1e-9)
     loud = env[env > env.max() - 60]  # silence before or after does not count as contrast
     return {"thirds_db": thirds_db(mid, sr), "centroid_hz": round(centroid), "rolloff85_hz": round(rolloff),
             "side_mid_db": _width(side, mid), "lr_r": round(_lr(x[:, 0], x[:, 1]), 2), "width_db": width,
+            "lr_r_bands": corr, "width_split": split,
             "dynamics_db": round(float(np.percentile(loud, 90) - np.percentile(loud, 10)), 1),
             "level_db": round(_db(mid), 1), "seconds": round(len(mid) / sr, 2)}
 
@@ -144,34 +164,81 @@ def _runs(diffs: list[tuple[int, float]], step: float) -> list[tuple[int, int, f
 
 def compare(ref: dict, cand: dict) -> dict:
     """How a candidate's profile differs from the reference's: per band (cand - ref,
-    dB), a distance (tone RMS over TONE_HZ + half the width gap + 0.3 x the
-    contrast gap) and the changes that would close it."""
+    dB), a distance and the changes that would close it.
+
+    distance = tone RMS over TONE_HZ (within the reference's `reliable_hz`, when it
+    has one) + 0.5 x the mean side/mid gap over WIDTH_BANDS + 2 x the mean L/R r
+    gap over them + 0.3 x the contrast gap. Width is read per band: a render as
+    wide as the reference overall but wide below 1 kHz and narrow above (where
+    İÇERİYE's piano is widest) is not the same sound."""
     diff = {c: round(cand["thirds_db"][c] - v, 1) for c, v in ref["thirds_db"].items()
             if v is not None and cand["thirds_db"].get(c) is not None}
-    tone = [(int(c), d) for c, d in diff.items() if TONE_HZ[0] <= int(c) <= TONE_HZ[1]]
+    lo_hz, hi_hz = TONE_HZ
+    if ref.get("reliable_hz"):
+        lo_hz, hi_hz = max(lo_hz, ref["reliable_hz"][0]), min(hi_hz, ref["reliable_hz"][1])
+    tone = [(int(c), d) for c, d in diff.items() if lo_hz <= int(c) <= hi_hz]
     tone_rms = float(np.sqrt(np.mean([d ** 2 for _, d in tone]))) if tone else float("nan")
     width = cand["side_mid_db"] - ref["side_mid_db"]
+    bands = [b for b in ref.get("width_db", {}) if b in cand.get("width_db", {})]
+    band_gap = {b: round(cand["width_db"][b] - ref["width_db"][b], 1) for b in bands}
+    r_gap = {b: round(cand["lr_r_bands"][b] - ref["lr_r_bands"][b], 2) for b in bands
+             if b in ref.get("lr_r_bands", {}) and b in cand.get("lr_r_bands", {})}
+    width_term = (0.5 * float(np.mean(np.abs(list(band_gap.values())))) if band_gap else 0.5 * abs(width)) + (
+        2.0 * float(np.mean(np.abs(list(r_gap.values())))) if r_gap else 0.0)
     dyn = cand["dynamics_db"] - ref["dynamics_db"]
     advice = []
     for lo, hi, d in _runs(tone, TONE_STEP_DB):
         where = f"{lo} Hz" if lo == hi else f"{lo}-{hi} Hz"
         advice.append(f"{d:+.1f} dB at {where}: {'cut' if d > 0 else 'boost'} it")
-    if abs(width) >= WIDTH_STEP_DB:
+    split = {k: cand["width_split"][k]["side_mid_db"] - v["side_mid_db"]
+             for k, v in ref.get("width_split", {}).items() if k in cand.get("width_split", {})}
+    off = {k: g for k, g in split.items() if abs(g) >= WIDTH_STEP_DB}
+    if len(off) == 2 and np.sign(off["below"]) == np.sign(off["above"]):
+        advice.append(f"side/mid {off['below']:+.1f} dB below {SPLIT_HZ} Hz, {off['above']:+.1f} dB above: "
+                      f"{'narrow' if off['above'] > 0 else 'widen'} it (Utility Width)")
+    else:
+        for k, g in off.items():
+            r = ref["width_split"][k]
+            how = ("Utility Bass Mono" if k == "below" and g > 0 else
+                   f"EQ Eight in M/S mode, the side {k} {SPLIT_HZ} Hz")
+            advice.append(f"side/mid {g:+.1f} dB {k} {SPLIT_HZ} Hz (the reference: {r['side_mid_db']:+.1f} dB, "
+                          f"r {r['lr_r']:+.2f}): {'narrow' if g > 0 else 'widen'} it there ({how})")
+    if not split and abs(width) >= WIDTH_STEP_DB:
         advice.append(f"side/mid {width:+.1f} dB: {'narrow' if width > 0 else 'widen'} it (Utility Width)")
     if abs(dyn) >= DYNAMICS_STEP_DB:
         advice.append(f"contrast between hits {dyn:+.1f} dB: " + (
             "less (narrow the velocities, longer release)" if dyn > 0 else
             "more (wider velocities, shorter release)"))
-    return {"diff_db": diff, "tone_rms_db": round(tone_rms, 2), "width_gap_db": round(width, 1),
+    return {"diff_db": diff, "tone_rms_db": round(tone_rms, 2), "tone_hz": [lo_hz, hi_hz],
+            "width_gap_db": round(width, 1), "width_band_gap_db": band_gap, "lr_r_band_gap": r_gap,
+            "width_split_gap_db": {k: round(g, 1) for k, g in split.items()},
             "dynamics_gap_db": round(dyn, 1),
             "centroid_ratio": round(cand["centroid_hz"] / max(ref["centroid_hz"], 1), 2),
-            "distance": round(tone_rms + 0.5 * abs(width) + 0.3 * abs(dyn), 2), "advice": advice}
+            "distance": round(tone_rms + width_term + 0.3 * abs(dyn), 2), "advice": advice}
+
+
+def _stem_sum(stems: Path) -> tuple[np.ndarray, int, list[str]]:
+    """Every stem added up: the mix again, as near as the separation gets (İÇERİYE's
+    bars 57-60: within 0.1 dB of the mix per 1/3 octave and per width band)."""
+    import soundfile as sf
+    parts = [(n, *sf.read(stems / f"{n}.wav", always_2d=True)) for n in STEM_NAMES if (stems / f"{n}.wav").is_file()]
+    if not parts:
+        raise ValueError(f"no stems in {stems}")
+    out = np.zeros((max(len(x) for _, x, _ in parts), max(x.shape[1] for _, x, _ in parts)))
+    for _, x, _ in parts:
+        out[:len(x), :x.shape[1]] += x
+    return out, parts[0][2], [p[0] for p in parts]
 
 
 def reference(work: str | Path, stem: str, bars: tuple[int, int] | None = None) -> dict:
-    """The stem's profile from analyze()'s work folder: from the mix over its
-    longest solo run (or `bars`), else from the stem (over `bars`, or every bar it
-    plays in) with a warning saying why."""
+    """The stem's profile from analyze()'s work folder.
+
+    Where the stem plays alone (its longest solo run, or `bars` when each of them
+    is solo) it is read from the mix, or from every stem added up when the mix is
+    missing: nothing else plays there, and what Demucs moved to another stem is
+    added back. Else from the stem (over `bars`, or every bar it plays in), with a
+    warning and `reliable_hz` on the profile: compare() leaves the bands outside it
+    out of the distance (STEM_RELIABLE_HZ)."""
     import soundfile as sf
     work = Path(work)
     a = json.loads((work / "analysis.json").read_text(encoding="utf-8"))
@@ -182,30 +249,47 @@ def reference(work: str | Path, stem: str, bars: tuple[int, int] | None = None) 
         raise ValueError(f"bars {bars[0]}-{bars[1]}: the first comes after the last")
     if not bars and stem not in TRACKED_STEMS:
         raise ValueError(f"analyze() follows {', '.join(TRACKED_STEMS)} per bar, not {stem}: give --bars")
-    spans = [bars] if bars else solo_spans(a.get("bars", []), stem)
-    warning = None
-    if spans and mix is not None and mix.exists():
-        b0, b1 = max(spans, key=lambda s: s[1] - s[0])
-        src, read_from = mix, "mix"
+    solo = solo_spans(a.get("bars", []), stem, least=1 if bars else MIN_SOLO_BARS)
+    if bars:  # the mix over bars where other things play would be read as the stem's sound
+        alone = {b for s0, s1 in solo for b in range(s0, s1 + 1)}
+        spans = [bars] if all(b in alone for b in range(bars[0], bars[1] + 1)) else []
     else:
-        why = f"the {stem} stem never plays alone" if not spans else f"no mix found ({sep})"
+        spans = solo
+    warning, reliable = None, None
+    if spans:
+        b0, b1 = max(spans, key=lambda s: s[1] - s[0])
+        if mix is not None and mix.exists():
+            x, sr = sf.read(mix, always_2d=True)
+            src, read_from = str(mix), "mix"
+        else:
+            x, sr, names = _stem_sum(stems)
+            src, read_from = str(stems), "stems summed"
+            warning = f"no mix found ({sep}): read from {' + '.join(names)} added up"
+    else:
         if bars:
             b0, b1 = bars
+            why = f"bars {b0}-{b1} are not the {stem} stem alone"
         else:
             played = [b["bar"] for b in a.get("bars", []) if stem in (b.get("stems") or [])]
             if not played:
                 raise ValueError(f"the {stem} stem plays in no bar")
             b0, b1 = min(played), max(played)
-        warning = (f"{why}: read from the stem, whose low end may sit in the bass stem and its centre in "
-                   f"the vocals")
-        src, read_from = stems / f"{stem}.wav", "stem"
-    x, sr = sf.read(src, always_2d=True)
+            why = f"the {stem} stem never plays alone"
+        reliable = list(STEM_RELIABLE_HZ)
+        warning = (f"{why}: read from the stem, whose low end may sit in the bass stem, its centre in the vocals, "
+                   f"and which holds what else plays with it; only {reliable[0]}-{reliable[1]} Hz is ranked and "
+                   f"its width may read wide")
+        x, sr = sf.read(stems / f"{stem}.wav", always_2d=True)
+        src, read_from = str(stems / f"{stem}.wav"), "stem"
     t0, t1 = max(0.0, bar_seconds(a["grid"], b0)), bar_seconds(a["grid"], b1 + 1)
     if t0 >= len(x) / sr:
-        raise ValueError(f"bars {b0}-{b1} start at {t0:.1f} s, after the end of {src.name} ({len(x) / sr:.1f} s)")
-    out = {"stem": stem, "read_from": read_from, "file": str(src), "bars": [b0, b1],
+        raise ValueError(f"bars {b0}-{b1} start at {t0:.1f} s, after the end of {Path(src).name} "
+                         f"({len(x) / sr:.1f} s)")
+    out = {"stem": stem, "read_from": read_from, "file": src, "bars": [b0, b1],
            "seconds": [round(t0, 3), round(min(t1, len(x) / sr), 3)],
            "profile": profile(x[int(t0 * sr):int(t1 * sr)], sr)}
+    if reliable:
+        out["profile"]["reliable_hz"] = reliable
     if warning:
         out["warning"] = warning
     return out
