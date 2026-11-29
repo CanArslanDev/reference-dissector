@@ -171,8 +171,18 @@ def starts(x: np.ndarray, at, bands=RISE["low"], before_ms: float = 30.0, after_
     return np.array([-1 if (s := _start(ys, int(t), before_ms, after_ms)) is None else s for t in at], dtype=int)
 
 
+def beyond(wide: np.ndarray, under: np.ndarray, max_lag_ms: float = 2) -> np.ndarray:
+    """What `wide` holds beyond `under` (two templates laid out alike):
+    wide less under, lined up within max_lag_ms and at its least-squares
+    level (none when that is negative)."""
+    _, lag = ncc(wide, under, samples(max_lag_ms))
+    under = shift(under, -lag)
+    c = float(np.dot(wide, under) / (np.dot(under, under) or 1.0))
+    return (wide - max(c, 0.0) * under).astype(np.float32)
+
+
 def aligned_template(x: np.ndarray, g: Group, length_ms: float, search_ms: float = 30, bands=None,
-                     median: bool = False) -> tuple[np.ndarray, int, int]:
+                     median: bool = False, less: Group | None = None) -> tuple[np.ndarray, int, int]:
     """(template, hits used, attack): template() over length_ms with the
     sound's start (start_of in `bands`, the climb from the floor: discover
     passes RISE of its role) `attack` samples in: PRE, unless the hits sit
@@ -181,9 +191,12 @@ def aligned_template(x: np.ndarray, g: Group, length_ms: float, search_ms: float
     lag only: a template 12 ms off matched its true sample at NCC 0.15
     instead of 0.85. In the full band the attack sat on the tail of the kick
     or 808 before a snare: 10 of 31 calibration templates (all six snares)
-    were 13-24 ms early."""
+    were 13-24 ms early. less: a group whose sound plays under every one of
+    g's hits (the hat a snare always sits on), taken out first (beyond)."""
     pre = PRE + samples(search_ms)
     wide, used = template(x, g, length_ms + search_ms * 2, pre=pre, median=median)
+    if less is not None:
+        wide = beyond(wide, template(x, less, length_ms + search_ms * 2, pre=pre, median=median)[0])
     onset = start_of(wide, pre, bands, before_ms=search_ms, floor=True) if bands else None
     if onset is None:
         onset = attack(wide, search=pre + samples(60))

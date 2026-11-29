@@ -462,3 +462,63 @@ def test_a_layer_on_every_snare_hit_does_not_hide_the_hat_under_it():
                 at["shk"].append(a + 44)
     assert heard_role(x, G(at["snare"]), [G(at["hat"])]) == "snare"
     assert heard_role(x, G(at["snare"]), [G(at["shk"]), G(at["hat"])]) == "snare"
+
+
+def hat_and_snare(snare: np.ndarray | None = None, accent: float = 1.0) -> tuple:
+    """16 bars at 100 BPM: a hat on 7 of the 16 steps (0.5-0.9), and a
+    quieter snare on beats 2 and 4 (0.3-0.6), always on a hat; without a
+    snare, the hats on those steps `accent` times as loud. (audio, grid,
+    {sound: attack times})."""
+    hat = burst(2, 60, 1500, 16000, 12)
+    step, lead = 60 / 100 / 4, 0.03
+    rng = np.random.default_rng(3)
+    x = np.random.default_rng(9).standard_normal(int(39.4 * SR)).astype(np.float32) * 0.003
+    truth: dict[str, list[float]] = {"hat": []}
+    for b in range(16):
+        for s in (0, 3, 4, 6, 10, 12, 13):
+            t = lead + (b * 16 + s) * step
+            a = int(round(t * SR))
+            x[a:a + len(hat)] += float(rng.uniform(0.5, 0.9)) * (accent if s in (4, 12) else 1.0) * hat
+            truth["hat"].append(t + attack_time(hat, "hat"))
+            if snare is not None and s in (4, 12):
+                x[a:a + len(snare)] += float(rng.uniform(0.3, 0.6)) * snare
+                truth.setdefault("snare", []).append(t + attack_time(snare, "snare"))
+    return x, Grid(100, lead, 4, 4), truth
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("snare_band,decay", [((500, 8000), 30), ((900, 12000), 60)])
+def test_a_quiet_snare_that_always_sits_on_a_hat_is_found(snare_band, decay):
+    """The snare's hits and the hats on beats 1 and 3 share a place in the
+    beat, and the hat alone matched the hat plus snare at NCC 0.74-0.85:
+    one group, no snare candidate (18 of 32 beats of such a sweep). Split
+    by the steps they sit on (steps_apart), the snare's template leaves the
+    hat out, and both are found."""
+    x, grid, truth = hat_and_snare(snare=burst(8, 250, *snare_band, decay))
+    sc = scored(*found(x, grid), truth)
+    assert sc["snare"]["f1_20"] > 0.95 and sc["hat"]["f1_20"] > 0.95
+
+
+@pytest.mark.slow
+def test_an_accented_hat_is_not_split_into_two_sounds():
+    """The same hat, twice as loud on beats 2 and 4, is one sound."""
+    x, grid, truth = hat_and_snare(accent=2.0)
+    templates, events = found(x, grid)
+    assert len(templates) == 1 and scored(templates, events, truth)["hat"]["f1_20"] > 0.95
+
+
+def test_steps_that_hold_two_sounds_are_split():
+    """steps_apart on one place's group: the hats on beat 1 and the hat
+    plus snare on 2 and 4 come apart; the hat alone (accented on 2 and 4)
+    stays one group."""
+    from refdissect.audio import band
+    from refdissect.detect import CLUSTER_MS, steps_apart
+    for snare, parts in ((burst(8, 250, 500, 8000, 30), 2), (None, 1)):
+        x, grid, _ = hat_and_snare(snare=snare, accent=1.0 if snare is not None else 2.0)
+        beats = [int(round((0.03 + k * 0.6) * SR)) for k in range(64) if k % 4 != 2]  # no hat on beat 3
+        g = Group(members=[(a, 0, 1.0, 1.0, 1.0) for a in beats])
+        got = steps_apart(band(x, "snare"), g, grid, CLUSTER_MS["snare"], 3)
+        assert len(got) == parts
+        if parts == 2:
+            steps = sorted(sorted(set(grid.step_in_bar(np.array(p.starts()) / SR).tolist())) for p in got)
+            assert steps == [[0], [4, 12]]

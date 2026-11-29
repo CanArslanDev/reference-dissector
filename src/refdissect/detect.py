@@ -26,7 +26,7 @@ nothing between 0.3 and 0.8.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from scipy.signal import find_peaks
@@ -34,7 +34,7 @@ from scipy.signal import find_peaks
 from . import layers
 from .audio import PRE, SR, band, samples
 from .grid import Grid
-from .hits import RISE, Group, aligned_template, group, merge, rise, starts, strength_peaks
+from .hits import RISE, Group, aligned_template, group, merge, rise, starts, strength_peaks, template
 from .xcorr import ncc, sliding_ncc
 
 CLUSTER_MS = {"kick": 80, "snare": 60, "hat": 40, "low": 80}
@@ -65,6 +65,8 @@ START_BANDS = ("hat", "snare", "kick")  # where a template's hits are seen to st
 ROLE_BAND = {"kick": "low", "snare": "snare", "hat": "hat"}  # where a guessed role's sound is compared
 SNARE_MID = 0.15  # a "hat" on a hat that adds this share from 150 to 1500 Hz beyond it is a snare (heard_role)
 COHIT = 0.8  # a "hat" with this share of its hits on a hat candidate's is read beyond that hat (heard_role)
+STEP_GAP = 0.1  # hits this much nearer their own steps' average than the others': two sounds (steps_apart)
+STEP_BANDS = ("snare",)  # where a place's group is split by step (steps_apart)
 RESIDUAL_MS = 10  # an onset this close to a template's hit is explained by it
 # How far before an onset-strength peak its start is looked for: a kick's
 # body peaks in the low band 30-32 ms after its click when it comes late
@@ -102,7 +104,8 @@ class Candidate:
     template (DETECT_MS, the sound's start `attack` samples in) and what
     that finds over the whole stem: start times (s), gains and NCCs. lead
     (s, <= 0): how much earlier its hits start than its template says
-    (starts_before)."""
+    (starts_before). less: the group of a sound under every one of its hits,
+    left out of its templates (steps_apart)."""
     band: str
     group: Group
     audio: np.ndarray
@@ -115,6 +118,7 @@ class Candidate:
     found: str = "grid"
     view_of: Candidate | None = None
     lead: float = 0.0
+    less: Group | None = None
 
 
 def new_energy_role(x: np.ndarray, g: Group, gap_ms: float = 10, span_ms: float = 60) -> tuple[str, dict]:
@@ -285,13 +289,15 @@ def found_by(x: np.ndarray, audio: np.ndarray, band_name: str, attack: int, min_
     return t[~tail], g[~tail], h[~tail]
 
 
-def candidate(x: np.ndarray, g: Group, band_name: str, found: str = "grid", median: bool = False) -> Candidate:
+def candidate(x: np.ndarray, g: Group, band_name: str, found: str = "grid", median: bool = False,
+              less: Group | None = None) -> Candidate:
     """A group's detection template, its start in the band of the role its
-    hits guess (new_energy_role, hits.RISE), and what it finds."""
+    hits guess (new_energy_role, hits.RISE), and what it finds; less: the
+    group of a sound under all its hits, left out of the template."""
     role = new_energy_role(x, g)[0]
-    short, _, at = aligned_template(x, g, 100, LOOK_BACK_MS[role], bands=RISE[role], median=median)
+    short, _, at = aligned_template(x, g, 100, LOOK_BACK_MS[role], bands=RISE[role], median=median, less=less)
     audio = short[:samples(DETECT_MS[band_name])]
-    return Candidate(band_name, g, audio, at, *found_by(x, audio, band_name, at), short, role, found)
+    return Candidate(band_name, g, audio, at, *found_by(x, audio, band_name, at), short, role, found, less=less)
 
 
 def refined(x: np.ndarray, c: Candidate, median: bool | None = None, more: float = 2.0) -> Candidate:
@@ -303,7 +309,7 @@ def refined(x: np.ndarray, c: Candidate, median: bool | None = None, more: float
     kick; rebuilt, it is the hat. In the other bands rebuilding made things
     worse: a few seeds that found the kick's body and more grew into a
     template that held the kick (suite kick F1 0.82 -> 0.75)."""
-    if c.band != "hat" or len(c.times) < max(3, more * c.group.count):
+    if c.band != "hat" or c.less is not None or len(c.times) < max(3, more * c.group.count):
         return c
     hits = np.round(c.times * SR).astype(int) - c.attack + PRE
     g = Group(members=[(int(s), 0, 1.0, float(1 / max(gain, 1e-3)), float(h))
@@ -385,11 +391,81 @@ def explains(L: dict) -> bool:
     return L["same_role"] and L["level_db_found"] >= -6.0
 
 
+def _rows(xb: np.ndarray, members: list, length: int) -> np.ndarray:
+    """The members' windows as template() lines them up, one row each."""
+    rows = [xb[a:a + length] * sign * gain for s, lag, sign, gain, _ in members
+            if (a := s - PRE - lag) >= 0 and a + length <= len(xb)]
+    return np.array(rows, dtype=np.float64).reshape(len(rows), length)
+
+
+def steps_apart(xb: np.ndarray, g: Group, grid: Grid, length_ms: float, min_hits: int,
+                gap: float = STEP_GAP) -> list[Group]:
+    """g split in two where the steps of the bar its hits sit on hold two
+    sounds: its hits' averages per step, joined by their likeness (average
+    linkage) into two sets of steps, each with min_hits or more; split when
+    the hits of each set match their own set's average (without them) gap
+    better than the other's (median NCC over the first length_ms of xb, the
+    band). Else [g].
+
+    A snare on beats 2 and 4 that always sits on a hat shares its place in
+    the beat (places: modulo a quarter note) with the hats on 1 and 3, and
+    group() put them in one group: the hat alone matched the hat plus snare
+    at NCC 0.74-0.85, over its threshold of 0.6. On a 16-bar sweep (a hat
+    on 7 of 16 steps, the snare on 4 and 12 at 0.3-0.6 or 0.5-1.0 of the
+    hat's 0.5-0.9, two hat and eight snare spectra) no snare candidate
+    formed on 18 of 32 beats. Split, the hits matched their own set's
+    average 0.14-0.39 better than the other's; one sound's steps split
+    apart (a hat on 1 and 3 against the same hat on 13) 0.02 or less."""
+    length = samples(length_ms)
+    steps = grid.step_in_bar(np.array([m[0] for m in g.members]) / SR)
+    uniq = sorted(set(steps.tolist()))
+    if len(uniq) < 2:
+        return [g]
+    by_step = {k: [m for m, s in zip(g.members, steps) if s == k] for k in uniq}
+    avg = {k: r.mean(axis=0) if len(r := _rows(xb, by_step[k], length)) else np.zeros(length) for k in uniq}
+    like = {(a, b): abs(ncc(avg[a], avg[b], samples(1))[0]) for a in uniq for b in uniq if a < b}
+    sets = [[k] for k in uniq]
+    while len(sets) > 2:
+        _, i, j = max((np.mean([like[min(a, b), max(a, b)] for a in sets[i] for b in sets[j]]), i, j)
+                      for i in range(len(sets)) for j in range(i + 1, len(sets)))
+        sets[i] += sets.pop(j)
+    parts = [[m for k in ks for m in by_step[k]] for ks in sets]
+    rows = [_rows(xb, p, length) for p in parts]
+    if min(len(r) for r in rows) < max(min_hits, 2):
+        return [g]
+    for own, other in ((rows[0], rows[1]), (rows[1], rows[0])):
+        total, theirs = own.sum(axis=0), other.mean(axis=0)
+        nearer = [abs(ncc((total - r) / (len(own) - 1), r, samples(1))[0]) - abs(ncc(theirs, r, samples(1))[0])
+                  for r in own]
+        if np.median(nearer) < gap:
+            return [g]
+    return [Group(members=p) for p in parts]
+
+
+def nearest_only(cands: list[Candidate]) -> list[Candidate]:
+    """Each candidate without the hits another one of cands finds within
+    SAME_MS at a higher NCC: the two halves of a group steps_apart split
+    each find the other's hits too, the hat alone the hat under a snare."""
+    out = []
+    for c in cands:
+        drop = np.zeros(len(c.times), bool)
+        for o in cands:
+            if o is not c:
+                i, j = pairs(c.times, o.times)
+                drop[i[o.ncc[j] > c.ncc[i]]] = True
+        out.append(replace(c, times=c.times[~drop], gains=c.gains[~drop], ncc=c.ncc[~drop]))
+    return out
+
+
 def grid_candidates(x: np.ndarray, grid: Grid, bands, min_hits: int, width_ms: float,
                     seeded: dict[str, np.ndarray] | None = None) -> list[Candidate]:
     """Groups of the onsets that share a place in the beat (places), per
     band, merged across places when their averages match. seeded: each
-    band's seeds(), when known already."""
+    band's seeds(), when known already. In the snare band a group whose
+    steps hold two sounds is split (steps_apart); the louder part is the
+    sound that plays on the other (a snare on a hat): its templates leave
+    the other part's sound out (candidate's less), and each part keeps the
+    hits it finds better than the other (nearest_only)."""
     out: list[Candidate] = []
     for band_name in bands:
         xb = band(x, band_name)
@@ -400,8 +476,14 @@ def grid_candidates(x: np.ndarray, grid: Grid, bands, min_hits: int, width_ms: f
             starts_k = np.round(t[where == k] * SR).astype(int)
             groups += [g for g in group(xb, starts=starts_k, threshold=0.6, cluster_ms=CLUSTER_MS[band_name])
                        if g.count >= min_hits]
-        out += [refined(x, candidate(x, g, band_name)) for g in merge(xb, groups, threshold=0.8, length_ms=100,
-                                                                      min_count=min_hits)]
+        for g in merge(xb, groups, threshold=0.8, length_ms=100, min_count=min_hits):
+            parts = steps_apart(xb, g, grid, CLUSTER_MS[band_name], min_hits) if band_name in STEP_BANDS else [g]
+            if len(parts) == 1:
+                out.append(refined(x, candidate(x, g, band_name)))
+                continue
+            loud = int(np.argmax([np.sum(template(xb, p, CLUSTER_MS[band_name])[0] ** 2) for p in parts]))
+            out += nearest_only([candidate(x, p, band_name, less=parts[1 - k] if k == loud else None)
+                                 for k, p in enumerate(parts)])
     return [c for c in out if len(c.times)]
 
 
@@ -628,7 +710,7 @@ def discover(drums: np.ndarray, grid: Grid, bands=("snare", "hat", "low"), min_h
     for c in kept:
         main = c.view_of or c
         audio, used, at = aligned_template(drums, c.group, MAX_MS, LOOK_BACK_MS[main.role], bands=RISE[main.role],
-                                           median=c.band == "hat")
+                                           median=c.band == "hat", less=c.less)
         slot_counts = Counter(grid.step_in_bar(np.array(c.group.starts()) / SR).tolist())
         # the energy guess (main.role) above, the reported role here: beyond a hat its hits land on
         hats = [o.group for o in kept if o.role == "hat" and (o.view_of or o) is not main]
