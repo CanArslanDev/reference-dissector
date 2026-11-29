@@ -292,7 +292,8 @@ def clap_layers(x: np.ndarray, templates: list[Template], echo=()) -> dict[str, 
     or more), under CLAP_BODY of it from 150 to 400 Hz, where a snare's
     body is and a clap has none. {name: "clap"}.
 
-    İÇERİYE's clap (14 hits, on beat 2 in some sections) adds 0.38 beyond
+    İÇERİYE's clap (14 template hits, all on beat 2, each on a hit of the
+    backbeat snare, which plays 2 and 4: 70) adds 0.38 beyond
     the backbeat snare, 0.01 of it there; the snare's low-band echo (36
     hits on it, 0.02) is an echo and stays a snare. Trap Kit one-shots
     layered on beat 2 of every other bar over a snare on 2 and 4 (a closed

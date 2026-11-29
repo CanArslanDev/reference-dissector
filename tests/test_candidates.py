@@ -287,3 +287,14 @@ def test_the_command_passes_the_copy_rule_on(tmp_path, monkeypatch):
     main(["candidates", str(tmp_path), "--out", str(tmp_path / "out")])
     main(["candidates", str(tmp_path), "--out", str(tmp_path / "out"), "--copy-mean-only"])
     assert seen == [True, False]
+
+
+def test_a_clap_pad_is_of_the_snare_family():
+    """A clap layer's pad keeps the role clap (live.make_plan, so the plan's
+    estimate scores it as the analysis names it); the style candidates know
+    kick, snare, hat and perc only, and read it as a perc, where it had
+    been a snare. It is a snare to them; an unknown role is still a perc."""
+    from refdissect.candidates import drum_roles
+    plan = {"tracks": {"drums": {"pads": {"38": {"role": "snare"}, "40": {"role": "clap"}, "43": {"role": "fx"},
+                                          "42": {"role": "hat"}}}}}
+    assert drum_roles(plan) == {38: "snare", 40: "snare", 43: "perc", 42: "hat"}

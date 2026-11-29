@@ -112,8 +112,13 @@ def _where(plan: dict, start_time: float) -> tuple[int, int]:
 
 
 def drum_roles(plan: dict) -> dict[int, str]:
-    return {int(k): (p.get("role") if p.get("role") in ROLES else "perc")
-            for k, p in plan["tracks"]["drums"]["pads"].items()}
+    """Each pad's role among ROLES: a clap is of the snare's family (live.PAD_FAMILY), anything else is a perc."""
+    from .live import PAD_FAMILY
+    out = {}
+    for k, p in plan["tracks"]["drums"]["pads"].items():
+        role = PAD_FAMILY.get(p.get("role"), p.get("role"))
+        out[int(k)] = role if role in ROLES else "perc"
+    return out
 
 
 def chord_line(melodic: dict | None) -> list[dict]:

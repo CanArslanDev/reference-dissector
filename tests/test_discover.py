@@ -572,8 +572,8 @@ def test_a_sound_between_the_beats_is_a_perc():
 
 
 def test_a_layer_on_the_snare_without_its_body_is_a_clap():
-    """İÇERİYE's clap layer (14 hits, every one on the backbeat snare, on
-    beat 2 in some sections) was a snare: the snare's second. Beyond the
+    """İÇERİYE's clap layer (14 template hits, all on beat 2, each on a hit
+    of the backbeat snare) was a snare: the snare's second. Beyond the
     snare (what its hits add less what the snare adds alone) it adds 0.38
     of what its hits add, 0.01 of that from 150 to 400 Hz, where a snare's
     body is. Here a noise clap on beat 2 of every other bar over a snare
