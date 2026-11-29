@@ -41,6 +41,13 @@ HOME_DB = 3.0  # contrast this far over a pitch's median across the bars counts 
 TONAL_DB = 6.0  # a 16th's own harmonics stand this far over the points half-way below them
 OWN_DB = 10.0  # a harmonic this much louder in the layer's bars is its own; a 16th this far over the quiet bars sounds
 MIN_BARS = 2
+SUSTAINED_STEMS = ("other", "piano", "guitar")  # the stems the melodic step looks for one in (not a bass, a vocal)
+# A transcribed note of the stem at a sustained note's pitch, UNDER_SHARE of it or more under that note, is the
+# layer's again, unless the stem starts that pitch at that 16th of the bar in KEEP_SHARE of the bars without the
+# layer (the other part's own pattern: İÇERİYE's piano starts G#4 on 16ths 3, 10 and 13 in 28-47 % of its
+# piano-only bars, on no other 16th in over 14 %)
+UNDER_SHARE = 0.5
+KEEP_SHARE = 0.25
 
 
 def _stft(mono: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -129,7 +136,9 @@ def find(x: np.ndarray, sr: int, grid: dict, n_bars: int, salient_db: float = SA
        where that level is OWN_DB over the quiet bars' 16ths (the pad stops
        on beat 3 of bar 16 and of bar 36) and they stand TONAL_DB over the
        points half-way below them (a struck note's broadband click does
-       not)."""
+       not).
+    A layer whose own harmonics are all even is none (why_none): that is
+    the series of the octave above, home an octave low."""
     from .timbre import bar_seconds
     mono = x.mean(axis=1) if x.ndim == 2 else x
     if len(mono) < N_FFT:
@@ -180,6 +189,14 @@ def find(x: np.ndarray, sr: int, grid: dict, n_bars: int, salient_db: float = SA
     if not own:
         out["bars"] = []  # nothing rises in those bars that the others lack: no layer of its own
         return out
+    if all(k % 2 == 0 for k in own):
+        # Its own harmonics all even: the series of the octave above, read an octave low. On the dev suite's
+        # melodic-1 and full-1 (a pad, a pluck and a lead in `other` all song) home was A2 with own harmonics
+        # 2, 4, 6, 12 and 2, 6, 12: the pad's A3 in the bars of every other chord, 33-48 notes flapping between
+        # G2, A2 and B2 (on home in 44-47 % of their 16ths; İÇERİYE's pad 89 %); a plan built them as a track
+        out["why_none"] = f"its own harmonics ({', '.join(map(str, own))}) are all even: the octave above's"
+        out["bars"] = []
+        return out
 
     def held_level(spec, m):
         return 10 * np.log10(sum(_at(spec, f, _hz(m) * k) for k in own) + 1e-30)
@@ -222,6 +239,8 @@ def find(x: np.ndarray, sr: int, grid: dict, n_bars: int, salient_db: float = SA
             last["duration"] += 0.25
         else:
             out["notes"].append({"pitch": m, "start_time": at, "duration": 0.25, "velocity": 100})
+    tracked = list(out["pitch"].values())
+    out["home_share"] = round(tracked.count(home) / len(tracked), 2) if tracked else 0.0  # İÇERİYE: 0.89
     return out
 
 
@@ -279,19 +298,94 @@ def describe(x: np.ndarray, sr: int, grid: dict, found: dict, n_bars: int) -> di
     return out
 
 
-def run(work: str | Path, stem: str = "other", out: str | Path | None = None, log=print) -> dict:
-    """sustained_<stem>.json and midi/<stem>_sustained.mid in the work folder."""
-    import mido
+def layer(path: str | Path, analysis: dict) -> dict:
+    """find() on a stem's file (stereo as it is) on analysis.json's grid and
+    bars, with describe()'s "sound" where it found notes."""
     import soundfile as sf
+    x, sr = sf.read(str(path), always_2d=True)
+    g = analysis["grid"]
+    bar_s = 60 / g["bpm"] * int(g.get("beats_per_bar", 4)) * 4 / int(g.get("beat_unit", 4))
+    n_bars = len(analysis.get("bars", [])) or int(analysis["source"]["duration_s"] / bar_s) + 1
+    res = find(x, sr, g, n_bars)
+    if res["notes"]:
+        res["sound"] = describe(x, sr, g, res, n_bars)
+    return json.loads(json.dumps(res, default=float))  # numpy's numbers as JSON's
+
+
+def doubled(notes: list[dict], found: dict, grid: dict) -> list[int]:
+    """The indices of a stem's transcribed notes (melodic.json's, in beats
+    from the audio's start) that are its sustained layer (find()'s) again:
+    at a sustained note's pitch, UNDER_SHARE of their length or more under
+    it, but for those the other part plays itself: started on a 16th of the
+    bar where the stem starts that pitch in KEEP_SHARE of the bars without
+    the layer or more (İÇERİYE: Basic Pitch's G#4s, 3.4 a bar where the pad
+    holds, 1.4 where the piano plays alone). The bar after each run counts
+    as the layer's (its notes run into it)."""
+    layer_notes = found.get("notes") or []
+    if not layer_notes or not notes:
+        return []
+    quarters = int(grid.get("beats_per_bar", 4)) * 4 / int(grid.get("beat_unit", 4))
+    steps = int(round(quarters * 4))
+    origin = float(grid.get("phase", 0.0)) * float(grid["bpm"]) / 60
+
+    def place(n):  # (bar from 1, 16th of the bar), at the nearest 16th
+        k = int(round((n["start_time"] - origin) * 4))
+        return k // steps + 1, k % steps
+    n_bars = len(found.get("levels_db") or []) or max(place(n)[0] for n in notes)
+    with_layer = {b for a, z in found["bars"] for b in range(a, z + 2)}
+    quiet = [b for b in range(1, n_bars + 1) if b not in with_layer]
+    starts: dict[tuple[int, int], set] = {}
+    for n in notes:
+        bar, s = place(n)
+        if bar in quiet:
+            starts.setdefault((n["pitch"], s), set()).add(bar)
+
+    def under(n):
+        a, z = n["start_time"], n["start_time"] + n["duration"]
+        return sum(max(0.0, min(z, q["start_time"] + q["duration"]) - max(a, q["start_time"]))
+                   for q in layer_notes if q["pitch"] == n["pitch"])
+    out = []
+    for i, n in enumerate(notes):
+        if n["duration"] <= 0 or under(n) < UNDER_SHARE * n["duration"]:
+            continue
+        own = len(starts.get((n["pitch"], place(n)[1]), ())) / len(quiet) if quiet else 0.0
+        if own < KEEP_SHARE:
+            out.append(i)
+    return out
+
+
+def hint(found: dict) -> str:
+    """The layer's sound in a line (describe()'s), for whoever picks its
+    instrument."""
+    sound = found.get("sound") or {}
+    own = list(found.get("harmonics") or [])
+    parts = [f"held, home MIDI {found['home']}"]
+    if own:
+        run_ = own == list(range(own[0], own[-1] + 1)) and len(own) > 1
+        parts.append(f"harmonics {own[0]}-{own[-1]}" if run_ else f"harmonics {', '.join(map(str, own))}")
+        if 1 not in own:
+            parts[-1] += " (little fundamental)"
+    sides = [v for v in ((sound.get("side_mid_db") or {}).get(str(k)) for k in own) if v is not None]
+    if sides:
+        parts.append(f"side over mid {min(sides):+.0f} to {max(sides):+.0f} dB")
+    vib = sound.get("vibrato") or {}
+    if vib.get("rate_hz"):
+        parts.append(f"vibrato {vib['rate_hz']:g} Hz, {vib['depth_cents']:g} cents")
+    return "; ".join(parts)
+
+
+def run(work: str | Path, stem: str = "other", out: str | Path | None = None, log=print) -> dict:
+    """sustained_<stem>.json and midi/<stem>_sustained.mid in the work
+    folder, and the layer into melodic.json's "sustained" where there is
+    one (as the melodic step puts it there), for plan."""
+    import mido
     work = Path(work)
     a = json.loads((work / "analysis.json").read_text(encoding="utf-8"))
-    x, sr = sf.read(Path(a["source"]["stems"]) / f"{stem}.wav", always_2d=True)
-    g = a["grid"]
-    bar_s = 60 / g["bpm"] * int(g.get("beats_per_bar", 4)) * 4 / int(g.get("beat_unit", 4))
-    n_bars = len(a.get("bars", [])) or int(a["source"]["duration_s"] / bar_s) + 1
-    res = find(x, sr, a["grid"], n_bars)
-    if res["notes"]:
-        res["sound"] = describe(x, sr, a["grid"], res, n_bars)
+    res = layer(Path(a["source"]["stems"]) / f"{stem}.wav", a)
+    if (work / "melodic.json").is_file():
+        m = json.loads((work / "melodic.json").read_text(encoding="utf-8"))
+        m.setdefault("sustained", {})[stem] = res
+        (work / "melodic.json").write_text(json.dumps(m, indent=1, ensure_ascii=False), encoding="utf-8")
     path = Path(out) if out else work / f"sustained_{stem}.json"
     path.write_text(json.dumps(res, indent=1), encoding="utf-8")
     if res["notes"]:

@@ -472,6 +472,33 @@ def test_a_plan_built_in_turkish(live, tmp_path):
     assert report["808_voices"] == {"want": 1, "live": 1, "same": True} and report["volumes_held"] == 3
 
 
+def test_a_held_layer_is_built_on_its_own_track(live, tmp_path):
+    """A plan with a held layer under `other` (live.make_plan's
+    "other_sustained"): built muted on a MIDI track of its own after the
+    stem's notes, "Diğer (uzun ses)" in Turkish, its notes in its clip; its
+    sound in the blueprint's meta, which the build ignores; the report
+    clean."""
+    plan, work = a_plan(tmp_path)
+    plan["tracks"]["melodic"]["other_sustained"] = {
+        "instrument": "Drift", "cents": 0, "stem": "other", "layer": "sustained", "bars": [[2, 3]],
+        "hint": "held, home MIDI 68; harmonics 5-12 (little fundamental)", "sound": {"home": 68},
+        "notes": [{"pitch": 68, "start_time": 4.0, "duration": 6.0, "velocity": 100},
+                  {"pitch": 69, "start_time": 10.0, "duration": 1.0, "velocity": 100}]}
+    (work / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    sim = live()
+    report = asyncio.run(B.build(work, log=lambda _: None, lang="tr"))
+    state = sim.state()
+    assert [t["name"] for t in state["tracks"]][2:6] == ["808", "Davul", "Diğer (nota)", "Diğer (uzun ses)"]
+    held = next(t for t in state["tracks"] if t["name"] == "Diğer (uzun ses)")
+    assert held["mute"] is True and [d["class_name"] for d in held["devices"]] == ["Drift"]
+    assert held["arrangement_clips"][0]["name"] == "Diğer (uzun ses)"
+    assert held["arrangement_clips"][0]["notes"] == [[68, 4, 6, 100], [69, 10, 1, 100]]
+    assert {"track": "Diğer (uzun ses)", "devices": ["Drift"], "notes": 2} in report["tracks"]
+    assert report["ok"] is True
+    bp = json.loads((work / "blueprint.json").read_text(encoding="utf-8"))
+    assert bp["meta"]["hints"]["Diğer (uzun ses)"]["sound"] == {"home": 68}
+
+
 def test_the_server_is_imported_with_the_full_profile():
     """live-build sets ABLETON_MCP_PROFILE=full before it imports
     MCP_Server.server, which registers its tools once, on import: in a fresh

@@ -27,7 +27,7 @@ import subprocess
 from pathlib import Path
 
 from . import __version__
-from .live import NAMES_808, build_spec, meter_of, one_shot_digest, refused
+from .live import NAMES_808, TRACK_NAMES, build_spec, meter_of, one_shot_digest, plan_lang, refused, stem_name
 from .render import pad_settings, settings_808
 
 FORMAT = "ableton-mcp-blueprint"
@@ -204,6 +204,14 @@ def make_blueprint(plan: dict, name: str, made: str | None = None, log=print, la
     out = {"format": FORMAT, "version": VERSION, "name": name, "made_by": made or made_by(),
            "tempo": float(plan["tempo"]), "time_signature": meter_of(plan), "length_beats": length,
            "locators": locators, "files": files, "tracks": spec}
+    # a held layer's sound (live.make_plan's hint and sound) has no place in a track (the schema refuses other
+    # fields): it goes in meta, which the build ignores, by the track's name, for whoever picks its instrument
+    lang = plan_lang(plan, lang)
+    hints = {TRACK_NAMES[lang][t["layer"]].format(stem=stem_name(t["stem"], lang)):
+             {"hint": t["hint"], "bars": t.get("bars"), "sound": t.get("sound")}
+             for t in plan["tracks"].get("melodic", {}).values() if t.get("hint") and t.get("layer")}
+    if hints:
+        out["meta"] = {"hints": hints}
     return out
 
 
@@ -218,7 +226,8 @@ def write(work: str | Path, out: str | Path | None = None, log=print, lang: str 
     plan = json.loads(data)
     folder = plan_file.parent
     blueprint = make_blueprint(plan, song_name(plan, folder), log=log, lang=lang)
-    blueprint["meta"] = {"plan": plan_file.name, "plan_sha1": hashlib.sha1(data).hexdigest()[:12]}
+    blueprint["meta"] = {"plan": plan_file.name, "plan_sha1": hashlib.sha1(data).hexdigest()[:12],
+                         **blueprint.get("meta", {})}
     target = Path(out) if out else folder / "blueprint.json"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(blueprint, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")

@@ -3,7 +3,8 @@
     analyze(stems)   -> analysis.json, bass808.json, templates/ (grid, tuning, drums, 808, sections;
                         <name>.npy what match compares, <name>.wav the sound alone),
                         loops/ (a cycle of each loop-like layer of the drums)
-    melodic()        -> melodic.json, basicpitch/             (notes per tonal stem, chords)
+    melodic()        -> melodic.json, basicpitch/             (notes per tonal stem, chords, a held layer
+                                                                under other/piano/guitar: sustained.py)
     match(library)   -> matches.json                          (library sound per template, verdicts)
     fit_808()        -> synth808.json, 808 one-shot .wav      (the synthesized 808)
     plan()           -> plan.json, midi/                      (what Live gets)
@@ -852,7 +853,28 @@ def melodic(work: str | Path, stems_dir: str | Path | None = None, min_hz: float
         log(f"  {s:7s} {len(info['notes']):4d} notes ({changed})")
     if "chords" in out:
         log(f"  chords: {len(out['chords']['segments'])} segments")
+    out["sustained"] = sustained(analysis, stems_dir, log)
     _save(work / "melodic.json", out)
+    return out
+
+
+def sustained(analysis: dict, stems_dir: str | Path, log=print) -> dict:
+    """The melodic step's last part: a held layer under each stem of
+    sustained.SUSTAINED_STEMS there is (sustained.layer: its bars, notes and
+    sound), by stem; plan gives each found one a MIDI track of its own and
+    takes its notes out of the stem's (sustained.doubled)."""
+    from . import sustained as sus
+    out = {}
+    for s in sus.SUSTAINED_STEMS:
+        path = Path(stems_dir) / f"{s}.wav"
+        if not path.is_file():
+            continue
+        out[s] = found = sus.layer(path, analysis)
+        if found["notes"]:
+            log(f"  {s:7s} sustained layer in bars {', '.join(f'{a}-{b}' for a, b in found['bars'])}: "
+                f"{len(found['notes'])} notes; {sus.hint(found)}")
+        else:
+            log(f"  {s:7s} no sustained layer" + (f" ({found['why_none']})" if found.get("why_none") else ""))
     return out
 
 
@@ -890,6 +912,11 @@ def plan(work: str | Path, stems_dir: str | Path | None = None, log=print, choke
     log(f"plan: {len(p['tracks']['drums']['notes'])} drum notes on {len(p['tracks']['drums']['pads'])} pads, "
         f"{len(p['tracks']['808']['notes'])} 808 notes" + (f", notes: {tonal}" if tonal else "")
         + f"; MIDI: {', '.join(str(w) for w in written)}")
+    for t in p["tracks"].get("melodic", {}).values():
+        if t.get("layer") == "sustained":
+            moved = (p["tracks"]["melodic"].get(t["stem"]) or {}).get("to_sustained", 0)
+            log(f"  {t['stem']}: a held layer in bars {', '.join(f'{a}-{b}' for a, b in t['bars'])} on a track of "
+                f"its own ({t['hint']}); {moved} of the stem's transcribed notes were it again, left to it")
     # İÇERİYE: "262 drum notes on 1 pads", and nothing said of the snare (74 hits) and perc (18) left out
     left = p["tracks"]["drums"].get("left_out") or []
     far = [x for x in left if x.get("reason", "no close match") == "no close match"]

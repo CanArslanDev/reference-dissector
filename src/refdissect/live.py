@@ -100,6 +100,8 @@ from .render import (
     takes_over,
     voices_808,
 )
+from .sustained import doubled
+from .sustained import hint as sustained_hint
 
 PADS = {"kick": [36, 35, 47, 45], "snare": [38, 40, 39, 37, 41], "hat": [42, 44, 46, 49, 51],
         "perc": [43, 48, 50, 52, 53]}
@@ -117,13 +119,15 @@ LIVE_OFF = {"Snap": "Off"}
 # a placeholder for the melodic tracks until a sound is chosen per stem; they
 # are built muted, so the reference stems still play as before
 MELODIC_INSTRUMENT = "Drift"
+SUSTAINED_KEY = "_sustained"  # a held layer's melodic track: "<stem>_sustained" (its MIDI: midi/<stem>_sustained.mid)
 # The built tracks' names and their clips', by language (plan/blueprint/live-build --lang; English by default,
 # as every build before 2026-11-29 named them). Only names: the blueprint finds the 808's track by NAMES_808, and
 # a sampler build_from_blueprint reports as "<track> pad <note>" by its last word
 TRACK_NAMES = {
     "en": {"808": "808 (synth)", "drums": "Drums (library)", "drums_clip": "Drums", "notes": "{stem} (notes)",
-           "ref": "REF {stem}", "stems": {}},
-    "tr": {"808": "808", "drums": "Davul", "drums_clip": "Davul", "notes": "{stem} (nota)", "ref": "Referans {stem}",
+           "sustained": "{stem} (sustained)", "ref": "REF {stem}", "stems": {}},
+    "tr": {"808": "808", "drums": "Davul", "drums_clip": "Davul", "notes": "{stem} (nota)",
+           "sustained": "{stem} (uzun ses)", "ref": "Referans {stem}",
            "stems": {"drums": "Davul", "bass": "Bas", "other": "Diğer", "piano": "Piyano", "guitar": "Gitar",
                      "vocals": "Vokal"}},
 }
@@ -553,7 +557,12 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
     and render of the plan, its Volume and the drum fader make it up
     (scale_files_to_full), and the build plays a copy scaled so (the
     blueprint's gain_db). With melodic
-    (melodic.json), each tonal stem's notes get a MIDI track. The plan
+    (melodic.json), each tonal stem's notes get a MIDI track, and a held
+    layer found under one (melodic.json's "sustained": sustained.py) a
+    track of its own, "<stem>_sustained" (SUSTAINED_KEY), with its bars,
+    its sound (describe's harmonics, side over mid, vibrato) and a hint in
+    a line; the stem's notes that are that layer again (sustained.doubled)
+    leave the stem's track (to_sustained: how many). The plan
     carries the grid's meter (beats_per_bar, beat_unit), which the build
     sets as Live's time signature, and lasts whole bars of it. With chokes
     (off by default: on the suite it moved producer-1 alone, its open hat
@@ -736,11 +745,25 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
     first = max(0.0, g.get("phase", 0.0)) * beats_per_second
     for s in analysis.get("sections", []):
         plan["locators"].append([f"{s['name']} ({s['start_bar']})", round(first + bar * (s["start_bar"] - 1), 3)])
-    for stem, info in (melodic or {}).get("stems", {}).items():
-        notes = [{k: n[k] for k in ("pitch", "start_time", "duration", "velocity")} for n in info["notes"]]
-        plan["tracks"].setdefault("melodic", {})[stem] = {"instrument": MELODIC_INSTRUMENT,
-                                                          "cents": info.get("tuning_cents", 0),
-                                                          "notes": no_overlaps(notes, None)}
+    tonal = (melodic or {}).get("stems", {})
+    held = {s: x for s, x in ((melodic or {}).get("sustained") or {}).items() if x.get("notes")}
+    keys = ("pitch", "start_time", "duration", "velocity")
+    for stem in dict.fromkeys([*tonal, *held]):
+        info = tonal.get(stem)
+        if info is not None:  # a held layer's notes that Basic Pitch read too play on its own track only
+            drop = set(doubled(info["notes"], held[stem], g)) if stem in held else set()
+            notes = [{k: n[k] for k in keys} for i, n in enumerate(info["notes"]) if i not in drop]
+            plan["tracks"].setdefault("melodic", {})[stem] = {"instrument": MELODIC_INSTRUMENT,
+                                                              "cents": info.get("tuning_cents", 0),
+                                                              "notes": no_overlaps(notes, None),
+                                                              **({"to_sustained": len(drop)} if drop else {})}
+        if stem in held:
+            layer = held[stem]
+            plan["tracks"].setdefault("melodic", {})[stem + SUSTAINED_KEY] = {
+                "instrument": MELODIC_INSTRUMENT, "cents": (info or {}).get("tuning_cents", 0),
+                "notes": no_overlaps([{k: n[k] for k in keys} for n in layer["notes"]], None),
+                "stem": stem, "layer": "sustained", "bars": layer["bars"], "hint": sustained_hint(layer),
+                "sound": {"home": layer["home"], "harmonics": layer.get("harmonics", []), **layer.get("sound", {})}}
     plan["levels"] = estimate_levels(plan, analysis, headroom_db)
     if scale_files:
         scale_files_to_full(plan)
@@ -1695,11 +1718,13 @@ def build_spec(plan: dict, bars: tuple[int, int] | None = None, stems_out: str |
                  "clips": [{"start": 0.0, "length": float(plan["length_beats"]), "name": names["drums_clip"],
                             "notes": drums["notes"]}] if drums["notes"] else []})
     for stem, t in plan["tracks"].get("melodic", {}).items():
-        local = stem_name(stem, lang)
-        spec.append({"name": names["notes"].format(stem=local), "instrument": t["instrument"], "mute": True,
+        local = stem_name(t.get("stem", stem), lang)
+        name = names[t.get("layer", "notes")].format(stem=local)  # a held layer's: names["sustained"]
+        spec.append({"name": name, "instrument": t["instrument"], "mute": True,
                      "volume_db": round(min(6.0, levels["stems_track_db"]), 1),
-                     "clips": [{"start": 0.0, "length": float(plan["length_beats"]), "name": local,
-                                "notes": t["notes"]}] if t["notes"] else []})
+                     "clips": [{"start": 0.0, "length": float(plan["length_beats"]),
+                                "name": name if "layer" in t else local, "notes": t["notes"]}]
+                     if t["notes"] else []})
     for stem, info in plan["stems"].items():
         spec.append({"name": names["ref"].format(stem=stem_name(stem, lang)), "kind": "audio",
                      "mute": bool(info["mute"]),

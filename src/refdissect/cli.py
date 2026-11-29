@@ -36,7 +36,8 @@
     refdissect melody-check work/song --stem piano --audio layers/piano.wav --notes piano.mid --bars 13-20
                                          (one layer of the stem, from another separation of the same file)
     refdissect space stems/other.wav --spans 40-56 100-116           (width, and the band-pass between spans)
-    refdissect sustained work/song --stem other      (a pad held under the piano: its bars, pitch per 16th, MIDI)
+    refdissect sustained work/song --stem other      (a pad held under the piano: its bars, pitch per 16th, MIDI;
+                                         melodic runs it too, and plan builds it on a track of its own)
     refdissect timbre work/song --stem other --candidates a.wav b.wav
                                          (the stem's sound from the mix where it plays alone; renders ranked)
     refdissect mix-gains stems/ --targets targets.json               (fader moves without re-recording)
