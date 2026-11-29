@@ -22,7 +22,9 @@ whole song the stem read +4..+12 dB at 2-6.3 kHz against the piano alone.
   L/R r per band and below/above 1 kHz, and the contrast between hits (p90 - p10
   of the 20 ms level).
 - `compare`: a candidate against the reference profile, a distance to rank by (tone,
-  width and r per band, contrast) and what to change, in words.
+  width and r per band, contrast, how much of it holds still) and what to change, in words.
+- `render`: the notes the plan plays for a stem (its own and its held layer's) over
+  the reference's bars, on each candidate sample, for `rank`.
 
 No harmonic ratios: a candidate is a render of the reference's own notes, so its
 1/3-octave balance holds them, note for note; a ratio read on two notes at once
@@ -55,6 +57,10 @@ TONE_STEP_DB = 4.0  # a band this far off is named in the advice
 WIDTH_STEP_DB = 1.5
 DYNAMICS_STEP_DB = 2.0
 MIN_SOLO_BARS = 2
+# How much of the sound holds still (held.split: over held.HOLD_S): MUAMMA's `other` 0.27-0.45 (a pad held all song
+# under plucks); its 740 short transcribed notes played on a strings sample, ranked first by tone, held far less.
+HOLD_WEIGHT = 20.0  # distance per unit of held-share gap (0.1 of the sound: 2, as 2 dB of tone RMS)
+HOLD_STEP = 0.1  # a gap this large is named in the advice
 
 
 def solo_spans(bars: list[dict], stem: str, least: int = MIN_SOLO_BARS) -> list[tuple[int, int]]:
@@ -142,7 +148,10 @@ def profile(x: np.ndarray, sr: int) -> dict:
     frames = mid[:len(mid) // hop * hop].reshape(-1, hop)
     env = 20 * np.log10(np.sqrt(np.mean(frames ** 2, axis=1)) + 1e-9)
     loud = env[env > env.max() - 60]  # silence before or after does not count as contrast
+    from . import held
+    held_share = round(held.share(held.split(mid, sr)[0], mid), 3) if len(mid) >= 2 * sr else None
     return {"thirds_db": thirds_db(mid, sr), "centroid_hz": round(centroid), "rolloff85_hz": round(rolloff),
+            "held_share": held_share,
             "side_mid_db": _width(side, mid), "lr_r": round(_lr(x[:, 0], x[:, 1]), 2), "width_db": width,
             "lr_r_bands": corr, "width_split": split,
             "dynamics_db": round(float(np.percentile(loud, 90) - np.percentile(loud, 10)), 1),
@@ -168,7 +177,8 @@ def compare(ref: dict, cand: dict) -> dict:
 
     distance = tone RMS over TONE_HZ (within the reference's `reliable_hz`, when it
     has one) + 0.5 x the mean side/mid gap over WIDTH_BANDS + 2 x the mean L/R r
-    gap over them + 0.3 x the contrast gap. Width is read per band: a render as
+    gap over them + 0.3 x the contrast gap + HOLD_WEIGHT x the held-share gap (how
+    much of the sound holds still: a pad against short notes). Width is read per band: a render as
     wide as the reference overall but wide below 1 kHz and narrow above (where
     İÇERİYE's piano is widest) is not the same sound."""
     diff = {c: round(cand["thirds_db"][c] - v, 1) for c, v in ref["thirds_db"].items()
@@ -186,6 +196,8 @@ def compare(ref: dict, cand: dict) -> dict:
     width_term = (0.5 * float(np.mean(np.abs(list(band_gap.values())))) if band_gap else 0.5 * abs(width)) + (
         2.0 * float(np.mean(np.abs(list(r_gap.values())))) if r_gap else 0.0)
     dyn = cand["dynamics_db"] - ref["dynamics_db"]
+    hold = (cand["held_share"] - ref["held_share"]) if (ref.get("held_share") is not None
+                                                         and cand.get("held_share") is not None) else None
     advice = []
     for lo, hi, d in _runs(tone, TONE_STEP_DB):
         where = f"{lo} Hz" if lo == hi else f"{lo}-{hi} Hz"
@@ -209,12 +221,18 @@ def compare(ref: dict, cand: dict) -> dict:
         advice.append(f"contrast between hits {dyn:+.1f} dB: " + (
             "less (narrow the velocities, longer release)" if dyn > 0 else
             "more (wider velocities, shorter release)"))
+    if hold is not None and abs(hold) >= HOLD_STEP:
+        advice.append(f"holds {abs(hold):.0%} {'more' if hold > 0 else 'less'} of its sound still (the reference "
+                      f"{ref['held_share']:.0%}): " + ("a shorter sound, or shorter notes" if hold > 0 else
+                                                       "a sustaining sound (a pad, slow attack), or longer notes"))
     return {"diff_db": diff, "tone_rms_db": round(tone_rms, 2), "tone_hz": [lo_hz, hi_hz],
+            "held_gap": None if hold is None else round(hold, 3),
             "width_gap_db": round(width, 1), "width_band_gap_db": band_gap, "lr_r_band_gap": r_gap,
             "width_split_gap_db": {k: round(g, 1) for k, g in split.items()},
             "dynamics_gap_db": round(dyn, 1),
             "centroid_ratio": round(cand["centroid_hz"] / max(ref["centroid_hz"], 1), 2),
-            "distance": round(tone_rms + width_term + 0.3 * abs(dyn), 2), "advice": advice}
+            "distance": round(tone_rms + width_term + 0.3 * abs(dyn) + (HOLD_WEIGHT * abs(hold) if hold is not None
+                                                                         else 0.0), 2), "advice": advice}
 
 
 def _stem_sum(stems: Path) -> tuple[np.ndarray, int, list[str]]:
@@ -230,7 +248,10 @@ def _stem_sum(stems: Path) -> tuple[np.ndarray, int, list[str]]:
     return out, parts[0][2], [p[0] for p in parts]
 
 
-def reference(work: str | Path, stem: str, bars: tuple[int, int] | None = None) -> dict:
+PARTS = ("all", "held", "short")  # the stem, what of it holds still (held.split), or the rest
+
+
+def reference(work: str | Path, stem: str, bars: tuple[int, int] | None = None, part: str = "all") -> dict:
     """The stem's profile from analyze()'s work folder.
 
     Where the stem plays alone (its longest solo run, or `bars` when each of them
@@ -238,8 +259,15 @@ def reference(work: str | Path, stem: str, bars: tuple[int, int] | None = None) 
     missing: nothing else plays there, and what Demucs moved to another stem is
     added back. Else from the stem (over `bars`, or every bar it plays in), with a
     warning and `reliable_hz` on the profile: compare() leaves the bands outside it
-    out of the distance (STEM_RELIABLE_HZ)."""
+    out of the distance (STEM_RELIABLE_HZ).
+
+    part "held" or "short": that part of the excerpt (held.split), so a held
+    layer's sound is ranked against what holds still of the stem and the
+    short notes' against the rest: MUAMMA's whole `other` (a pad under
+    plucks) ranked a strings sample playing 740 short notes first."""
     import soundfile as sf
+    if part not in PARTS:
+        raise ValueError(f"part {part!r}: one of {', '.join(PARTS)}")
     work = Path(work)
     a = json.loads((work / "analysis.json").read_text(encoding="utf-8"))
     stems = Path(a["source"]["stems"])
@@ -285,9 +313,13 @@ def reference(work: str | Path, stem: str, bars: tuple[int, int] | None = None) 
     if t0 >= len(x) / sr:
         raise ValueError(f"bars {b0}-{b1} start at {t0:.1f} s, after the end of {Path(src).name} "
                          f"({len(x) / sr:.1f} s)")
-    out = {"stem": stem, "read_from": read_from, "file": src, "bars": [b0, b1],
+    excerpt = x[int(t0 * sr):int(t1 * sr)]
+    if part != "all":
+        from .held import split
+        excerpt = split(excerpt, sr)[0 if part == "held" else 1]
+    out = {"stem": stem, "read_from": read_from, "file": src, "bars": [b0, b1], "part": part,
            "seconds": [round(t0, 3), round(min(t1, len(x) / sr), 3)],
-           "profile": profile(x[int(t0 * sr):int(t1 * sr)], sr)}
+           "profile": profile(excerpt, sr)}
     if reliable:
         out["profile"]["reliable_hz"] = reliable
     if warning:
@@ -304,3 +336,74 @@ def rank(ref: dict, files: list[str | Path]) -> list[dict]:
         c = compare(ref["profile"], profile(x, sr))
         out.append({"file": str(f), **c})
     return sorted(out, key=lambda r: r["distance"])
+
+
+def sample_root(x: np.ndarray, sr: int) -> float | None:
+    """A sample's pitch (MIDI, fractional): the median of pYIN over its first 2 s."""
+    import librosa
+    mono = x.mean(axis=1) if x.ndim == 2 else x
+    f0, _, _ = librosa.pyin(mono[:2 * sr].astype(np.float32), fmin=50, fmax=2000, sr=sr)
+    f0 = f0[np.isfinite(f0)]
+    return float(librosa.hz_to_midi(np.median(f0))) if len(f0) else None
+
+
+def stem_notes(work: str | Path, stem: str, part: str = "all") -> list[dict]:
+    """The notes the plan plays for a stem (melodic.json), in beats from the
+    audio's start: its held layer's (part "held"), its own ("short"), or both."""
+    m = json.loads((Path(work) / "melodic.json").read_text(encoding="utf-8"))
+    own = (m.get("stems", {}).get(stem) or {}).get("notes") or []
+    held = (m.get("sustained", {}).get(stem) or {}).get("notes") or []
+    return {"held": held, "short": own}.get(part, [*own, *held])
+
+
+def render(work: str | Path, stem: str, samples: list[str | Path], out_dir: str | Path,
+           bars: tuple[int, int], notes: list[dict] | None = None, release_s: float = 0.05,
+           part: str = "all") -> list[Path]:
+    """Each sample playing the stem's notes (stem_notes of `part`, or `notes`) over
+    `bars`, as long as each note is (a held note held, not cut to the sample's
+    first moment), transposed by resampling from the sample's own pitch
+    (sample_root), mono at the sample's rate: OUT_DIR/<sample>.wav. A file
+    that does not read, or a sample whose pitch cannot be read, is skipped. Notes longer than the sample end
+    with it."""
+    import soundfile as sf
+    from scipy.signal import resample_poly
+    work = Path(work)
+    a = json.loads((work / "analysis.json").read_text(encoding="utf-8"))
+    g = a["grid"]
+    bps = float(g["bpm"]) / 60
+    t0, t1 = bar_seconds(g, bars[0]), bar_seconds(g, bars[1] + 1)
+    notes = stem_notes(work, stem, part) if notes is None else notes
+    inside = [n for n in notes if t0 <= n["start_time"] / bps < t1]
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written = []
+    for path in samples:
+        try:
+            x, sr = sf.read(str(path), always_2d=True)
+        except (sf.LibsndfileError, OSError):  # not a sound file this reads: skipped, as an unpitched one
+            continue
+        root = sample_root(x, sr)
+        if root is None:
+            continue
+        y = x.mean(axis=1)
+        mix = np.zeros(int((t1 - t0) * sr) + sr)
+        for n in inside:
+            semis = n["pitch"] + (n.get("cents", 0) or 0) / 100 - root
+            ratio = 2 ** (semis / 12)
+            up, down = 1000, max(1, int(round(1000 * ratio)))
+            z = resample_poly(y, up, down)
+            length = int((n["duration"] / bps + release_s) * sr)
+            z = z[:length].copy()
+            fade = min(int(release_s * sr), len(z))
+            if fade:
+                z[-fade:] *= np.linspace(1, 0, fade)
+            i = int((n["start_time"] / bps - t0) * sr)
+            z = z[:max(0, len(mix) - i)]
+            mix[i:i + len(z)] += z * (n.get("velocity", 100) / 127)
+        peak = float(np.abs(mix).max())
+        if peak > 0:
+            mix *= 0.5 / peak
+        dest = out_dir / f"{Path(path).stem}.wav"
+        sf.write(str(dest), mix, sr)
+        written.append(dest)
+    return written

@@ -37,9 +37,13 @@
                                          (one layer of the stem, from another separation of the same file)
     refdissect space stems/other.wav --spans 40-56 100-116           (width, and the band-pass between spans)
     refdissect sustained work/song --stem other      (a pad held under the piano: its bars, pitch per 16th, MIDI;
+                                         or one held all song that the notes cut short (held.py);
                                          melodic runs it too, and plan builds it on a track of its own)
     refdissect timbre work/song --stem other --candidates a.wav b.wav
                                          (the stem's sound from the mix where it plays alone; renders ranked)
+    refdissect timbre work/song --stem other --part held --render pad.wav strings.wav
+                                         (a pad held all song: ranked against what holds still of the stem,
+                                         each sample playing the held notes as long as they are)
     refdissect mix-gains stems/ --targets targets.json               (fader moves without re-recording)
     refdissect candidates work/song --out sketches --n 6 --seed 1 --section A
                                          (8-bar beats drawn from the plan's statistics, rendered, in one round)
@@ -414,9 +418,10 @@ def _space(a):
 def _timbre(a):
     from .timbre import SPLIT_HZ as SPLIT
     from .timbre import rank, reference
-    ref = reference(a.work, a.stem, _bars(a.bars) if a.bars else None)
+    ref = reference(a.work, a.stem, _bars(a.bars) if a.bars else None, part=a.part)
     p = ref["profile"]
-    print(f"{a.stem}: read from the {ref['read_from']}, bars {ref['bars'][0]}-{ref['bars'][1]}: centroid "
+    which = "" if a.part == "all" else f" ({a.part} part)"
+    print(f"{a.stem}{which}: read from the {ref['read_from']}, bars {ref['bars'][0]}-{ref['bars'][1]}: centroid "
           f"{p['centroid_hz']} Hz, roll-off {p['rolloff85_hz']} Hz, side/mid {p['side_mid_db']:+.1f} dB "
           f"(r {p['lr_r']}), contrast {p['dynamics_db']} dB")
     split = p.get("width_split", {})
@@ -426,9 +431,22 @@ def _timbre(a):
               + "; per band " + ", ".join(f"{b} Hz {w:+.1f}" for b, w in p["width_db"].items()))
     if ref.get("warning"):
         print(f"  warning: {ref['warning']}")
-    ref["candidates"] = rank(ref, a.candidates or [])
-    if not a.candidates:
-        print("  no --candidates: render the reference's notes with each candidate sound and pass the files")
+    files = list(a.candidates or [])
+    if a.render:
+        from .timbre import render
+        made = render(a.work, a.stem, a.render, Path(a.work) / f"timbre_{a.stem}_{a.part}", tuple(ref["bars"]),
+                      part=a.part)
+        whose = {"all": "its own and its held layer's", "held": "its held layer's", "short": "its own"}[a.part]
+        print(f"  rendered the plan's {a.stem} notes ({whose}), bars {ref['bars'][0]}-"
+              f"{ref['bars'][1]}, on {len(made)} of {len(a.render)} samples -> "
+              f"{Path(a.work) / f'timbre_{a.stem}_{a.part}'}")
+        files += [str(f) for f in made]
+    if "held_share" in p and p["held_share"] is not None:
+        print(f"  holds {p['held_share']:.0%} of its sound still (over 0.8 s)")
+    ref["candidates"] = rank(ref, files)
+    if not files:
+        print("  no --candidates or --render: render the reference's notes with each candidate sound and pass "
+              "the files, or give the samples to --render")
     for i, c in enumerate(ref["candidates"], 1):
         print(f"  {i}. {Path(c['file']).name}: distance {c['distance']} (tone {c['tone_rms_db']} dB, "
               f"width {c['width_gap_db']:+.1f}"
@@ -436,7 +454,8 @@ def _timbre(a):
               + f", contrast {c['dynamics_gap_db']:+.1f})")
         for line in c["advice"]:
             print(f"       {line}")
-    out = Path(a.out) if a.out else Path(a.work) / f"timbre_{a.stem}.json"
+    out = Path(a.out) if a.out else Path(a.work) / (f"timbre_{a.stem}.json" if a.part == "all"
+                                                    else f"timbre_{a.stem}_{a.part}.json")
     out.write_text(json.dumps(ref, indent=1, ensure_ascii=False), encoding="utf-8")
     print(f"-> {out}")
 
@@ -671,6 +690,12 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--bars", default=None, help="a-b: read these bars instead of the longest solo run")
     s.add_argument("--candidates", nargs="*", help="renders of the reference's notes, one per candidate sound")
     s.add_argument("--out", default=None, help="default: WORK/timbre_<stem>.json")
+    s.add_argument("--part", choices=("all", "held", "short"), default="all",
+                   help="held: rank against what of the stem holds still (its held layer: a pad), with its held "
+                        "notes; short: the rest, with the stem's own notes (default all)")
+    s.add_argument("--render", nargs="*", default=None,
+                   help="samples (one-shots) to play the plan's notes of the stem on, its held layer's too, over "
+                        "the bars read: WORK/timbre_<stem>/<sample>.wav, ranked with the candidates")
     s.set_defaults(run=_timbre)
 
     s = sub.add_parser("sustained", help="a held layer (a pad) under another part of a tonal stem: the bars it "

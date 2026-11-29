@@ -93,7 +93,9 @@ def truth_basic_pitch(audio, out_dir, presets, files=None):
     result = {"stems": {}, "model": "basic-pitch 0.4.0", "backend": "FAKE", "python": "3.11",
               "settings": {"presets": presets, "files": files or {}}}
     for path in map(Path, audio):
-        truth = json.loads((path.parents[1] / "events.json").read_text())["notes"] if path.stem == "other" else [
+        # the stem's beat folder (stems-htdemucs/other.wav), or the run's for its short part (runs/<tag>/held/)
+        beat = next(p for p in path.parents if (p / "events.json").is_file())
+        truth = json.loads((beat / "events.json").read_text())["notes"] if path.stem == "other" else [
             {"t": 1.0, "end": 1.5, "midi": 64}, {"t": 2.0, "end": 2.5, "midi": 67}]
         notes = [{"start_s": n["t"], "end_s": n["end"], "start_frame": 0, "end_frame": 1, "midi": n["midi"],
                   "amplitude": 0.5, "onset": 0.9, "bend": [0]} for n in truth]

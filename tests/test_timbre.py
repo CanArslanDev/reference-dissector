@@ -259,3 +259,76 @@ def test_profile_edge_cases_stay_finite():
         timbre.profile(noise[:441], SR)
     silent = timbre.profile(np.zeros((SR, 2)), SR)
     json.dumps(silent, allow_nan=False)
+
+
+def _held_and_plucked(seconds=4.0, held=True):
+    """A held chord (C3 E3 G3, steady) or the same pitches plucked on 8ths (60 ms decay)."""
+    t = np.arange(int(seconds * SR)) / SR
+    x = np.zeros(len(t))
+    for k, m in enumerate((48, 52, 55)):
+        tone = sum(0.1 / h * np.sin(2 * np.pi * 440 * 2 ** ((m - 69) / 12) * h * t + k) for h in range(1, 6))
+        if held:
+            x += tone
+        else:
+            x += tone * np.exp(-((t + k * 0.1) % 0.3) / 0.06)
+    return np.stack([x, x], axis=1) * 0.3
+
+
+def test_profile_reads_how_much_holds_still_and_compare_ranks_by_it():
+    pad, plucks = timbre.profile(_held_and_plucked(), SR), timbre.profile(_held_and_plucked(held=False), SR)
+    assert pad["held_share"] > 0.8 and plucks["held_share"] < 0.5
+    c = timbre.compare(pad, plucks)
+    assert c["held_gap"] < -0.3 and any("a sustaining sound" in a for a in c["advice"])
+    assert c["distance"] >= timbre.HOLD_WEIGHT * abs(c["held_gap"])
+    assert timbre.compare(pad, timbre.profile(_held_and_plucked(), SR))["held_gap"] == 0.0
+    short = timbre.profile(_held_and_plucked(1.0), SR)  # too short to say
+    assert short["held_share"] is None and timbre.compare(pad, short)["held_gap"] is None
+
+
+def test_reference_reads_the_held_or_the_short_part(tmp_path):
+    mix = _held_and_plucked(7.2) + _held_and_plucked(7.2, held=False)
+    work = _work(tmp_path, mix)
+    whole = timbre.reference(work, "other")
+    pad = timbre.reference(work, "other", part="held")
+    rest = timbre.reference(work, "other", part="short")
+    assert pad["part"] == "held" and rest["part"] == "short"
+    assert pad["profile"]["held_share"] > whole["profile"]["held_share"] > rest["profile"]["held_share"]
+    with pytest.raises(ValueError):
+        timbre.reference(work, "other", part="pad")
+
+
+def test_render_plays_the_parts_notes_as_long_as_they_are(tmp_path):
+    work = _work(tmp_path, np.concatenate([_piano_like(2.4)] * 3))
+    (work / "melodic.json").write_text(json.dumps({
+        "stems": {"other": {"notes": [{"pitch": 72, "start_time": 4.0, "duration": 0.25, "velocity": 100}]}},
+        "sustained": {"other": {"notes": [{"pitch": 60, "start_time": 4.0, "duration": 4.0, "velocity": 100}]}}}))
+    assert len(timbre.stem_notes(work, "other")) == 2
+    assert [n["pitch"] for n in timbre.stem_notes(work, "other", "held")] == [60]
+    t = np.arange(int(3 * SR)) / SR
+    sample = tmp_path / "a4.wav"
+    sf.write(sample, 0.3 * np.sin(2 * np.pi * 440 * t), SR)
+    (tmp_path / "noise.txt").write_text("not a sound")
+    made = timbre.render(work, "other", [sample, tmp_path / "noise.txt"], tmp_path / "out", (2, 3), part="held")
+    assert made == [tmp_path / "out" / "a4.wav"]
+    y, sr = sf.read(made[0])
+    assert sr == SR and len(y) >= int(4.8 * SR)
+    loud = np.abs(y) > 0.05
+    on = np.flatnonzero(loud)
+    assert on[0] / SR < 0.05 and on[-1] / SR > 2.3  # bar 2 from its start, the whole bar (4 beats at 100 BPM)
+    f = np.fft.rfftfreq(SR, 1 / SR)
+    spec = np.abs(np.fft.rfft(y[:SR]))
+    assert abs(f[np.argmax(spec)] - 261.6) < 3  # C4 (MIDI 60), from the sample's A4
+
+
+def test_cli_renders_the_held_part(tmp_path, capsys):
+    work = _work(tmp_path, _held_and_plucked(7.2))
+    (work / "melodic.json").write_text(json.dumps({"stems": {"other": {"notes": []}}, "sustained": {"other": {
+        "notes": [{"pitch": 60, "start_time": 4.0, "duration": 8.0, "velocity": 100}]}}}))
+    t = np.arange(int(5 * SR)) / SR
+    sample = tmp_path / "pad.wav"
+    sf.write(sample, 0.3 * np.sin(2 * np.pi * 440 * t), SR)
+    main(["timbre", str(work), "--stem", "other", "--part", "held", "--render", str(sample)])
+    out = json.loads((work / "timbre_other_held.json").read_text())
+    assert out["part"] == "held" and out["candidates"][0]["file"].endswith("timbre_other_held/pad.wav")
+    printed = capsys.readouterr().out
+    assert "(held part)" in printed and "its held layer's" in printed and "holds" in printed

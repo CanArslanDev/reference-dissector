@@ -41,6 +41,9 @@ HOME_DB = 3.0  # contrast this far over a pitch's median across the bars counts 
 TONAL_DB = 6.0  # a 16th's own harmonics stand this far over the points half-way below them
 OWN_DB = 10.0  # a harmonic this much louder in the layer's bars is its own; a 16th this far over the quiet bars sounds
 MIN_BARS = 2
+THROUGH_UNDER_MIX_DB = 20.0  # a stem this far under the mix is bleed (the dev suite's empty stems: 27-30 dB)
+THROUGH_MIN_NOTES = 8
+THROUGH_SPAN = 0.5  # the held notes sound in this share of the song's 16ths at least (MUAMMA's pad: 0.97)
 SUSTAINED_STEMS = ("other", "piano", "guitar")  # the stems the melodic step looks for one in (not a bass, a vocal)
 # A transcribed note of the stem at a sustained note's pitch, UNDER_SHARE of it or more under that note, is the
 # layer's again, unless the stem starts that pitch at that 16th of the bar in KEEP_SHARE of the bars without the
@@ -298,9 +301,15 @@ def describe(x: np.ndarray, sr: int, grid: dict, found: dict, n_bars: int) -> di
     return out
 
 
-def layer(path: str | Path, analysis: dict) -> dict:
+def layer(path: str | Path, analysis: dict, notes: list[dict] | None = None,
+          under_mix_db: float | None = None, short_out: str | Path | None = None) -> dict:
     """find() on a stem's file (stereo as it is) on analysis.json's grid and
-    bars, with describe()'s "sound" where it found notes."""
+    bars, with describe()'s "sound" where it found notes. Where find() finds
+    no bars (a layer held through more of the song than it leaves out has no
+    quiet bars to stand against), through() looks for one held all song, given
+    the stem's transcribed notes and how far under the mix it plays; the
+    stem without its held part goes to short_out (the file's "short") where
+    it finds one."""
     import soundfile as sf
     x, sr = sf.read(str(path), always_2d=True)
     g = analysis["grid"]
@@ -309,7 +318,76 @@ def layer(path: str | Path, analysis: dict) -> dict:
     res = find(x, sr, g, n_bars)
     if res["notes"]:
         res["sound"] = describe(x, sr, g, res, n_bars)
+    elif notes is not None:
+        res = {**res, **through(x, sr, g, n_bars, notes, under_mix_db)}
+        short = res.pop("short", None)
+        if short is not None and short_out is not None:
+            Path(short_out).parent.mkdir(parents=True, exist_ok=True)
+            sf.write(str(short_out), short, sr, subtype="FLOAT")
+            res["short"] = str(short_out)
     return json.loads(json.dumps(res, default=float))  # numpy's numbers as JSON's
+
+
+def through(x: np.ndarray, sr: int, grid: dict, n_bars: int, notes: list[dict],
+            under_mix_db: float | None = None) -> dict:
+    """A layer held through the song (held.py): the stem's held part (what
+    holds still over held.HOLD_S), its notes, and how much of them the stem's
+    transcribed notes hold (held.cover). It is the stem's layer, mode
+    "through", where the stem plays within THROUGH_UNDER_MIX_DB of the mix
+    (a stem of bleed does not count), the held part has THROUGH_MIN_NOTES
+    notes or more, they sound in THROUGH_SPAN of the song's 16ths or more
+    (span), and the transcription holds under held.COVER_WARN of them: the
+    transcription cut a held sound into short notes. MUAMMA's pad: 740
+    notes of 0.14 s at the median held 0.33 of it; its held notes span 0.93.
+    A synthetic beat with no tonal part, whose transcription heard nothing,
+    had 8 held notes at F#6 in 7 bars: no layer held through. Its "short" is the rest
+    of the stem, for the step to transcribe again (pipeline.melodic).
+    Otherwise none, with why_none and the cover."""
+    from . import held as hd
+    from .timbre import bar_seconds
+    h, short = hd.split(x, sr)
+    found = hd.notes(h.mean(axis=1) if h.ndim == 2 else h, sr, grid)
+    cov = hd.cover(notes, found["notes"])
+    bps = float(grid["bpm"]) / 60
+    mids = np.asarray(found["steps"]) * bps + 0.125  # each 16th's middle, in beats
+    on = np.zeros(len(mids), bool)
+    for n in found["notes"]:
+        on |= (mids >= n["start_time"]) & (mids < n["start_time"] + n["duration"])
+    span = float(on.mean()) if len(on) else 0.0
+    out: dict = {"held_share": round(hd.share(h, x), 3), "held_notes": len(found["notes"]), "cover": cov,
+                 "span": round(span, 3)}
+    why = None
+    if under_mix_db is not None and under_mix_db > THROUGH_UNDER_MIX_DB:
+        why = f"the stem plays {under_mix_db:.0f} dB under the mix (bleed: over {THROUGH_UNDER_MIX_DB:g})"
+    elif len(found["notes"]) < THROUGH_MIN_NOTES:
+        why = f"its held part has {len(found['notes'])} notes (under {THROUGH_MIN_NOTES})"
+    elif span < THROUGH_SPAN:
+        why = f"its held notes sound in {span:.0%} of the song (under {THROUGH_SPAN:.0%}): not held through it"
+    elif cov is not None and cov >= hd.COVER_WARN:
+        why = f"the transcription holds {cov:.0%} of its held part (a held layer of its own under {hd.COVER_WARN:.0%})"
+    if why:
+        out["why_none"] = why
+        return out
+    starts = [bar_seconds(grid, b) for b in range(1, n_bars + 2)]
+    sounding = np.zeros(n_bars, bool)
+    for n in found["notes"]:
+        a, z = n["start_time"] / bps, (n["start_time"] + n["duration"]) / bps
+        for b in range(n_bars):
+            if a < starts[b + 1] and z > starts[b]:
+                sounding[b] = True
+    runs, start = [], None
+    for b in range(n_bars + 1):
+        if b < n_bars and sounding[b]:
+            start = b if start is None else start
+        elif start is not None:
+            runs.append([start + 1, b])
+            start = None
+    pcs = [n["pitch"] for n in found["notes"] for _ in range(max(1, int(round(n["duration"] * 4))))]
+    home = max(set(pcs), key=pcs.count)
+    width = hd.share(h[:, 0] - h[:, 1], h[:, 0] + h[:, 1]) if h.ndim == 2 and h.shape[1] > 1 else None
+    out.update({"mode": "through", "home": int(home), "bars": runs, "notes": found["notes"], "short": short,
+                "side_mid_db": round(10 * np.log10(width + 1e-12), 1) if width is not None else None})
+    return out
 
 
 def doubled(notes: list[dict], found: dict, grid: dict) -> list[int]:
@@ -322,6 +400,8 @@ def doubled(notes: list[dict], found: dict, grid: dict) -> list[int]:
     holds, 1.4 where the piano plays alone). The bar after each run counts
     as the layer's (its notes run into it)."""
     layer_notes = found.get("notes") or []
+    if found.get("mode") == "through":  # the stem's notes were transcribed from what the held part leaves
+        return []
     if not layer_notes or not notes:
         return []
     quarters = int(grid.get("beats_per_bar", 4)) * 4 / int(grid.get("beat_unit", 4))
@@ -359,6 +439,13 @@ def hint(found: dict) -> str:
     instrument."""
     sound = found.get("sound") or {}
     own = list(found.get("harmonics") or [])
+    if found.get("mode") == "through":
+        parts = [f"held through the song, home MIDI {found['home']}"]
+        if found.get("side_mid_db") is not None:
+            parts.append(f"side over mid {found['side_mid_db']:+.0f} dB")
+        if found.get("cover") is not None:
+            parts.append(f"the stem's transcription held {found['cover']:.0%} of it")
+        return "; ".join(parts)
     parts = [f"held, home MIDI {found['home']}"]
     if own:
         run_ = own == list(range(own[0], own[-1] + 1)) and len(own) > 1
@@ -382,7 +469,12 @@ def run(work: str | Path, stem: str = "other", out: str | Path | None = None, lo
     import mido
     work = Path(work)
     a = json.loads((work / "analysis.json").read_text(encoding="utf-8"))
-    res = layer(Path(a["source"]["stems"]) / f"{stem}.wav", a)
+    given = None
+    if (work / "melodic.json").is_file():  # its transcribed notes: a layer held all song is looked for too
+        given = (json.loads((work / "melodic.json").read_text(encoding="utf-8")).get("stems", {}).get(stem)
+                 or {}).get("notes")
+    res = layer(Path(a["source"]["stems"]) / f"{stem}.wav", a, notes=given,
+                short_out=work / "held" / f"{stem}.wav" if given is not None else None)
     if (work / "melodic.json").is_file():
         m = json.loads((work / "melodic.json").read_text(encoding="utf-8"))
         m.setdefault("sustained", {})[stem] = res

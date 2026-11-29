@@ -844,8 +844,26 @@ def melodic(work: str | Path, stems_dir: str | Path | None = None, min_hz: float
             with np.load(run["stems"][s]["posteriorgram"]) as z:
                 pgs[s] = z["note"].astype(np.float32)
     drums = stems_dir / "drums.wav"  # masks the tonal stems' notes (melodic.consensus)
-    out = mel.build(analysis, transcribed, audio, pgs, snap_ms, voting, drop_below, tunings,
-                    masker=read(drums) if drums.is_file() else None)
+    masker = read(drums) if drums.is_file() else None
+    out = mel.build(analysis, transcribed, audio, pgs, snap_ms, voting, drop_below, tunings, masker=masker)
+    # a layer held through the song that the transcription cut short (sustained.through): its notes from its held
+    # part, and the stem's own transcribed again from what that leaves (the chords keep the whole stem's)
+    found = sustained(analysis, stems_dir, log, notes={s: i["notes"] for s, i in out["stems"].items()},
+                      under_mix=_under_mix(stems_dir, audio), held_dir=work / "held")
+    again = [s for s, f in found.items() if f.get("mode") == "through" and f.get("short") and s in transcribed]
+    if again:
+        run2 = transcribe([Path(found[s]["short"]) for s in again], work / "basicpitch_short", PRESETS,
+                          {s: files[s] for s in again})
+        for s in again:
+            transcribed[s] = _load(Path(run2["stems"][s]["notes"]))
+            audio[s] = read(found[s]["short"])
+        rebuilt = mel.build(analysis, {s: transcribed[s] for s in again}, audio, {}, snap_ms, voting, drop_below,
+                            tunings, masker=masker)
+        for s in again:
+            before = len(out["stems"][s]["notes"])
+            out["stems"][s] = {**rebuilt["stems"][s], "from": "short", "notes_whole_stem": before}
+            log(f"  {s:7s} transcribed again without its held part: {before} -> {len(out['stems'][s]['notes'])} "
+                f"notes")
     floor_from = "808" if top is not None else ("parameter" if min_hz else None)
     out["source"] = {"stems": str(stems_dir), "model": run["model"], "backend": run["backend"],
                      "python": run["python"], "settings": {"presets": PRESETS, "files": files},
@@ -875,7 +893,7 @@ def melodic(work: str | Path, stems_dir: str | Path | None = None, min_hz: float
                 + "): plan plays the notes as transcribed")
     if "chords" in out:
         log(f"  chords: {len(out['chords']['segments'])} segments")
-    out["sustained"] = sustained(analysis, stems_dir, log)
+    out["sustained"] = found
     _save(work / "melodic.json", out)
     return out
 
@@ -891,23 +909,58 @@ def _bar_runs(bars: list[int]) -> str:
     return ", ".join(f"{a}-{z}" if z > a else str(a) for a, z in runs)
 
 
-def sustained(analysis: dict, stems_dir: str | Path, log=print) -> dict:
+def _under_mix(stems_dir: Path, audio: dict[str, np.ndarray]) -> dict[str, float]:
+    """How far each stem in `audio` plays under the mix (dB, RMS): the
+    separated file (separation.json's audio) where there is one, else every
+    stem added up."""
+    sep = Path(stems_dir) / "separation.json"
+    mix = None
+    if sep.is_file():
+        p = Path(_load(sep).get("audio") or "")
+        mix = read(p) if p.is_file() else None
+    if mix is None:
+        parts = [read(f) for f in sorted(Path(stems_dir).glob("*.wav"))]
+        if not parts:
+            return {}
+        n = max(len(x) for x in parts)
+        mix = np.zeros(n)
+        for x in parts:
+            mix[:len(x)] += x
+
+    def db(x):
+        return 10 * np.log10(np.mean(np.square(x)) + 1e-20)
+    return {s: round(db(mix) - db(x), 1) for s, x in audio.items()}
+
+
+def sustained(analysis: dict, stems_dir: str | Path, log=print, notes: dict[str, list] | None = None,
+              under_mix: dict[str, float] | None = None, held_dir: str | Path | None = None) -> dict:
     """The melodic step's last part: a held layer under each stem of
     sustained.SUSTAINED_STEMS there is (sustained.layer: its bars, notes and
     sound), by stem; plan gives each found one a MIDI track of its own and
-    takes its notes out of the stem's (sustained.doubled)."""
+    takes its notes out of the stem's (sustained.doubled). Given the stems'
+    transcribed notes, a stem where none comes and goes is looked at for one
+    held all song (sustained.through; its short part to held_dir/<stem>.wav),
+    and how much of the stem's held part its notes hold is logged."""
     from . import sustained as sus
+    from .held import COVER_WARN
     out = {}
     for s in sus.SUSTAINED_STEMS:
         path = Path(stems_dir) / f"{s}.wav"
         if not path.is_file():
             continue
-        out[s] = found = sus.layer(path, analysis)
+        given = (notes or {}).get(s) if notes is not None else None
+        out[s] = found = sus.layer(path, analysis, notes=given, under_mix_db=(under_mix or {}).get(s),
+                                   short_out=Path(held_dir) / f"{s}.wav" if held_dir and given is not None else None)
         if found["notes"]:
-            log(f"  {s:7s} sustained layer in bars {', '.join(f'{a}-{b}' for a, b in found['bars'])}: "
-                f"{len(found['notes'])} notes; {sus.hint(found)}")
+            log(f"  {s:7s} sustained layer in bars {_bar_runs([b for a, z in found['bars'] for b in range(a, z + 1)])}"
+                f": {len(found['notes'])} notes; {sus.hint(found)}")
         else:
             log(f"  {s:7s} no sustained layer" + (f" ({found['why_none']})" if found.get("why_none") else ""))
+        cov = found.get("cover")
+        bleed = (under_mix or {}).get(s, 0.0) > sus.THROUGH_UNDER_MIX_DB  # the dev suite's empty stems: 34-36 dB
+        if cov is not None and cov < COVER_WARN and found.get("mode") != "through" and not bleed:
+            log(f"  {s:7s} warning: its notes hold {cov:.0%} of the stem's held part ({found['held_notes']} held "
+                f"notes): a held sound may be cut into short notes")
     return out
 
 
