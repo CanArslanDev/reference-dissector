@@ -36,6 +36,7 @@
     refdissect melody-check work/song --stem piano --audio layers/piano.wav --notes piano.mid --bars 13-20
                                          (one layer of the stem, from another separation of the same file)
     refdissect space stems/other.wav --spans 40-56 100-116           (width, and the band-pass between spans)
+    refdissect sustained work/song --stem other      (a pad held under the piano: its bars, pitch per 16th, MIDI)
     refdissect timbre work/song --stem other --candidates a.wav b.wav
                                          (the stem's sound from the mix where it plays alone; renders ranked)
     refdissect mix-gains stems/ --targets targets.json               (fader moves without re-recording)
@@ -171,6 +172,9 @@ def _plan_options(s) -> None:
                         "from 0 s: by a bar less that line (bar 1 holds the pickup), or by its distance where it "
                         "comes before 0 s; notes, the stems' clips, locators and the end alike (live.onto_live_bars; "
                         "off by default: docs/01)")
+    s.add_argument("--own-sounds", action="store_true",
+                   help="a sound nothing in the library matches closely plays its own template (the median of its "
+                        "hits in the drum stem, templates/<name>.wav) instead of being left out (off by default)")
 
 
 def _plan_kwargs(a) -> dict:
@@ -179,13 +183,15 @@ def _plan_kwargs(a) -> dict:
     out = {**({"chokes": False} if not a.chokes else {}), **({"live_sr": a.live_sr} if a.live_sr else {})}
     if a.align_bar1:
         out["align_bar1"] = True
+    if getattr(a, "own_sounds", False):
+        out["own_sounds"] = True
     return {"plan": out} if out else {}
 
 
 def _plan(a):
     from .pipeline import plan
     plan(a.work, chokes=a.chokes, live_sr=a.live_sr,
-         align_bar1=a.align_bar1)
+         align_bar1=a.align_bar1, own_sounds=a.own_sounds)
 
 
 def _build(a):
@@ -412,6 +418,11 @@ def _timbre(a):
     print(f"-> {out}")
 
 
+def _sustained(a):
+    from .sustained import run
+    run(a.work, a.stem, a.out, log=_say)
+
+
 def _gains(a):
     from .mixsim import gains_to_targets
     from .symmetric import load_stems
@@ -636,6 +647,13 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--candidates", nargs="*", help="renders of the reference's notes, one per candidate sound")
     s.add_argument("--out", default=None, help="default: WORK/timbre_<stem>.json")
     s.set_defaults(run=_timbre)
+
+    s = sub.add_parser("sustained", help="a held layer (a pad) under another part of a tonal stem: the bars it "
+                                         "holds, its pitch per 16th, notes and MIDI, and its sound")
+    s.add_argument("work", help="analyze()'s work folder")
+    s.add_argument("--stem", default="other")
+    s.add_argument("--out", default=None, help="default: WORK/sustained_<stem>.json")
+    s.set_defaults(run=_sustained)
 
     s = sub.add_parser("mix-gains", help="the gain per recorded stem that reaches a target level")
     s.add_argument("stems", help="folder of recorded (post-fader) stems")

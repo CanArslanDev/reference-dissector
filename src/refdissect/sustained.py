@@ -1,0 +1,315 @@
+"""A sustained layer (a pad, a held synth) hidden under another part of a tonal stem.
+
+İÇERİYE (Khontkar, 2026, 100 BPM, C# minor): its `other` stem held a piano that
+never stops and, in bars 3-4, 13-20, 29-36 and 45-52, a held G#4 that goes up
+to A4 on beat 3 of every other bar. Basic Pitch's 794 notes mixed the two; the
+pad never showed as notes of its own, as it has almost no fundamental (its
+harmonics 5-12, 2-3 kHz, carry it) and the piano plays G# too. Read by eye it
+was taken first for a melody (piano left over after a subtraction), then the
+A4s for gaps, as only G#4's harmonics were followed. What found it: lines that
+stay put through a bar while the piano's decay, on a harmonic series, and per
+16th the candidate pitches compared.
+
+- `steady`: per bar, the power present through it.
+- `contrast`: how much a harmonic series on f0 stands out over the points
+  half-way between its harmonics.
+- `find`: the layer's home pitch, the bars it holds, its own harmonics, its
+  pitch per 16th and notes merged from them.
+- `describe`: harmonics re the strongest, side over mid per harmonic, and the
+  vibrato on the strongest harmonic.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import scipy.signal as ss
+
+N_FFT = 8192
+HOP = 512
+PRESENT_PCT = 25  # what is present through a bar: this percentile of its frames
+HARMONICS = range(1, 17)
+F_MIN, F_MAX = 150.0, 9000.0  # where the harmonics are read
+MIDI_RANGE = (45, 84)
+WINDOW_CENTS = 25.0  # a harmonic is read this close to where it should be (a semitone is 100)
+SALIENT_DB = 6.0  # the bars that hold a layer and the rest lie this far apart (their means) or it is none
+BASE_PCT = 20  # a pitch's contrast is read against this percentile of its bars
+HOME_DB = 3.0  # contrast this far over a pitch's median across the bars counts towards the home pitch
+TONAL_DB = 6.0  # a 16th's own harmonics stand this far over the points half-way below them
+OWN_DB = 10.0  # a harmonic this much louder in the layer's bars is its own; a 16th this far over the quiet bars sounds
+MIN_BARS = 2
+
+
+def _stft(mono: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    f, t, z = ss.stft(mono, sr, nperseg=N_FFT, noverlap=N_FFT - HOP, boundary=None, padded=False)
+    return f, t, np.abs(z) ** 2
+
+
+def steady(power: np.ndarray, pct: float = PRESENT_PCT) -> np.ndarray:
+    """Per bin, the power present through these frames: its pct percentile
+    (a held line stays; a struck note's partials decay under it). A ratio
+    to the high percentile instead lost İÇERİYE's pad: its detuned voices
+    beat 15 dB."""
+    return np.percentile(power, pct, axis=1)
+
+
+def _at(spec: np.ndarray, f: np.ndarray, hz: float, cents: float = WINDOW_CENTS) -> float:
+    """The peak power within `cents` of hz (one bin at least): voices
+    detuned a few cents split a harmonic into peaks either side of it."""
+    lo, hi = hz * 2 ** (-cents / 1200), hz * 2 ** (cents / 1200)
+    i0 = min(int(np.searchsorted(f, lo)), int(np.argmin(np.abs(f - hz))) - 1)
+    i1 = max(int(np.searchsorted(f, hi)), int(np.argmin(np.abs(f - hz))) + 1)
+    return float(spec[max(i0, 0):i1 + 1].max())
+
+
+def _hz(midi: float) -> float:
+    return 440.0 * 2 ** ((midi - 69) / 12)
+
+
+def contrast(spec: np.ndarray, f: np.ndarray, f0: float) -> float:
+    """How much a harmonic series on f0 stands out: the mean, over its
+    harmonics 2-16 in F_MIN-F_MAX, of each one's level over the level half a
+    harmonic below it (dB). Read against the half-way points, f0 / 2 does
+    not win, and a missing fundamental does not count."""
+    ks = [k for k in HARMONICS if k > 1 and F_MIN <= f0 * (k - 0.5) and f0 * k <= F_MAX]
+    if not ks:
+        return 0.0
+    return float(np.mean([10 * np.log10((_at(spec, f, f0 * k) + 1e-30) / (_at(spec, f, f0 * (k - 0.5)) + 1e-30))
+                          for k in ks]))
+
+
+def split(levels: np.ndarray) -> tuple[float, float]:
+    """(the level that best splits these into a low and a high set, the
+    gap between their means): the split with the most variance between the
+    two sets (Otsu)."""
+    v = np.sort(np.asarray(levels, dtype=float))
+    if len(v) < 2:
+        return float("inf"), 0.0
+    best = (-1.0, float("inf"), 0.0)
+    for i in range(1, len(v)):
+        lo, hi = v[:i], v[i:]
+        between = len(lo) * len(hi) * (hi.mean() - lo.mean()) ** 2
+        if between > best[0]:
+            best = (between, float(hi[0]), float(hi.mean() - lo.mean()))
+    return best[1], best[2]
+
+
+def find(x: np.ndarray, sr: int, grid: dict, n_bars: int, salient_db: float = SALIENT_DB,
+         least: int = MIN_BARS) -> dict:
+    """The sustained layer of a stem (stereo or mono), on analysis.json's
+    grid: {home: its main pitch, bars: the runs of bars it holds, harmonics:
+    the ones that carry it, pitch: per 16th ("bar.16th") where it sounds,
+    notes: merged, in quarter-note beats from the audio's start as
+    melodic.json's and the plan's are, levels_db: each bar's contrast at
+    home}.
+
+    1. Per bar, what is present through it (steady) and how much each
+       pitch's series stands out (contrast); home is the pitch whose
+       contrast rises most over its own BASE_PCT percentile across the bars
+       (summed above HOME_DB): a layer that comes and goes, not the part that
+       plays everywhere (a piano struck on every beat stood out more in every
+       bar). Over the median instead, a layer in over half the bars set the
+       median and the bars without it came out as the layer. A layer held
+       through more than 1 - BASE_PCT of the bars has no quiet bars to stand
+       against and is not found.
+    2. The bars it holds: home's contrast over the split between the bars
+       that hold it and the rest (split), where the two sets lie salient_db
+       apart or more, in runs of `least` bars. A fixed margin over the quiet
+       bars' 25th percentile took in quiet bars where the other part changes
+       from bar to bar (a piano's two chords: -8 and +2 dB).
+    3. Its own harmonics: those that rise in its bars within OWN_DB of the
+       most any rises, and by OWN_DB at least (İÇERİYE: 5-12, 22-30 dB,
+       where the piano is quiet; the fundamental and harmonics 2-4, which
+       the piano's G#s share, rose 5-13 dB).
+    4. Per 16th, in its bars and the bar after each run, the pitch near home
+       (2 semitones either way) whose own harmonics hold the most, kept
+       where that level is OWN_DB over the quiet bars' 16ths (the pad stops
+       on beat 3 of bar 16 and of bar 36) and they stand TONAL_DB over the
+       points half-way below them (a struck note's broadband click does
+       not)."""
+    from .timbre import bar_seconds
+    mono = x.mean(axis=1) if x.ndim == 2 else x
+    if len(mono) < N_FFT:
+        return {"home": None, "bars": [], "harmonics": [], "pitch": {}, "notes": [], "levels_db": []}
+    f, t, p = _stft(mono, sr)
+    step = 60.0 / float(grid["bpm"]) / 4  # a 16th
+    quarters = int(grid.get("beats_per_bar", 4)) * 4 / int(grid.get("beat_unit", 4))  # a bar, in quarter notes
+    steps = int(round(quarters * 4))
+    origin = float(grid.get("phase", 0.0)) * float(grid["bpm"]) / 60  # bar 1, in beats from the audio's start
+    spans = [(bar_seconds(grid, b), bar_seconds(grid, b + 1)) for b in range(1, n_bars + 1)]
+    specs = []
+    for a, z in spans:
+        k = (t >= a) & (t < z)
+        specs.append(steady(p[:, k]) if k.sum() >= 4 else None)
+    pitches = range(*MIDI_RANGE)
+    table = np.array([[contrast(sp, f, _hz(m)) if sp is not None else 0.0 for m in pitches] for sp in specs])
+    excess = table - np.percentile(table, BASE_PCT, axis=0)  # what comes and goes, not what plays everywhere
+    home = int(pitches[int(np.argmax(np.maximum(excess - HOME_DB, 0).sum(axis=0)))])
+    levels = table[:, home - MIDI_RANGE[0]]
+    floor, gap = split(levels)
+    on = levels >= floor if gap >= salient_db else np.zeros(len(levels), bool)
+    runs, start = [], None
+    for b in range(n_bars + 1):
+        if b < n_bars and on[b]:
+            start = b if start is None else start
+        elif start is not None:
+            if b - start >= least:
+                runs.append((start + 1, b))
+            start = None
+    out = {"home": home, "bars": [list(r) for r in runs], "split_db": round(floor, 1), "gap_db": round(gap, 1),
+           "salient_db": salient_db,
+           "levels_db": [round(float(v), 1) for v in levels], "harmonics": [], "pitch": {}, "notes": []}
+    if not runs:
+        return out
+    held = [b for r in runs for b in range(r[0], r[1] + 1)]
+    quiet = [b for b in range(1, n_bars + 1) if not on[b - 1] and specs[b - 1] is not None]
+    if not quiet:
+        return out
+    f0 = _hz(home)
+
+    def lv(b, k):
+        return 10 * np.log10(_at(specs[b - 1], f, f0 * k) + 1e-30)
+    rise = {k: float(np.median([lv(b, k) for b in held]) - np.median([lv(b, k) for b in quiet]))
+            for k in HARMONICS if f0 * k <= F_MAX}
+    top = max(rise.values())
+    own = [k for k, d in rise.items() if d >= max(OWN_DB, top - OWN_DB)]
+    out["harmonics"] = own
+    if not own:
+        out["bars"] = []  # nothing rises in those bars that the others lack: no layer of its own
+        return out
+
+    def held_level(spec, m):
+        return 10 * np.log10(sum(_at(spec, f, _hz(m) * k) for k in own) + 1e-30)
+
+    def tonal(spec, m):  # its own harmonics over the points half-way below them: a click is broadband
+        return float(np.mean([10 * np.log10((_at(spec, f, _hz(m) * k) + 1e-30)
+                                            / (_at(spec, f, _hz(m) * (k - 0.5)) + 1e-30)) for k in own]))
+
+    def sixteenths(b):
+        a = spans[b - 1][0]
+        for s in range(steps):
+            k = (t >= a + s * step) & (t < a + (s + 1) * step)
+            if k.any():
+                yield s, p[:, k].mean(axis=1)
+    base = float(np.median([held_level(spec, home) for b in quiet for _, spec in sixteenths(b)]))
+    cands = range(home - 2, home + 3)
+    bars = sorted({b for r in runs for b in range(r[0], min(r[1] + 1, n_bars) + 1)})
+    seq = []  # (bar, 16th, pitch or None, its level held)
+    for b in bars:
+        for s, spec in sixteenths(b):
+            m = max(cands, key=lambda c: held_level(spec, c))
+            loud = held_level(spec, m) >= base + OWN_DB
+            seq.append((b, s, int(m) if loud and tonal(spec, m) >= TONAL_DB else None, loud))
+    # A 16th where the pitch changes holds both pitches in its window, so neither looks tonal
+    # (İÇERİYE: 16th 12 after the A4s in 9 of 14 bars, 16th 8 in 2). The 186 ms window's
+    # loudest pitch there lags; a 23 ms window put each move ~60 ms into the 16th, so most of
+    # it is already the next pitch: a lone loud hole between two tracked 16ths takes the
+    # pitch that follows it.
+    for i in range(1, len(seq) - 1):
+        b, s, m, loud = seq[i]
+        if m is None and loud and seq[i - 1][2] is not None and seq[i + 1][2] is not None:
+            seq[i] = (b, s, seq[i + 1][2], loud)
+    for b, s, m, _ in seq:
+        if m is None:
+            continue
+        out["pitch"][f"{b}.{s}"] = m
+        at = origin + (b - 1) * quarters + s / 4
+        last = out["notes"][-1] if out["notes"] else None
+        if last and last["pitch"] == m and abs(last["start_time"] + last["duration"] - at) < 1e-6:
+            last["duration"] += 0.25
+        else:
+            out["notes"].append({"pitch": m, "start_time": at, "duration": 0.25, "velocity": 100})
+    return out
+
+
+def describe(x: np.ndarray, sr: int, grid: dict, found: dict, n_bars: int) -> dict:
+    """The layer's sound from find()'s result: its harmonics (dB re its
+    strongest own harmonic; `shared` lists those the other part also plays,
+    whose levels are uncertain), what its bars hold over the quiet bars, power for power, so
+    the other part (the piano) drops out; side over mid per harmonic, the
+    same way; and its vibrato (rate, depth in cents) on its strongest own
+    harmonic."""
+    from .timbre import bar_seconds
+    if x.ndim == 1:
+        x = np.stack([x, x], axis=1)
+    elif x.shape[1] == 1:
+        x = np.concatenate([x, x], axis=1)
+    mid, side = x[:, :2].mean(axis=1), (x[:, 0] - x[:, 1]) / 2
+    f, t, pm = _stft(mid, sr)
+    _, _, ps = _stft(side, sr)
+    held = {b for r in found["bars"] for b in range(r[0], r[1] + 1)}
+
+    def per_bar(p, bars):
+        rows = []
+        for b in bars:
+            k = (t >= bar_seconds(grid, b)) & (t < bar_seconds(grid, b + 1))
+            if k.sum() >= 4:
+                rows.append(steady(p[:, k]))
+        return np.median(np.array(rows), axis=0) if rows else np.zeros(len(f))
+    quiet = [b for b in range(1, n_bars + 1) if b not in held]
+    lm = np.maximum(per_bar(pm, held) - per_bar(pm, quiet), 0)
+    ls = np.maximum(per_bar(ps, held) - per_bar(ps, quiet), 0)
+    f0 = _hz(found["home"])
+    h = {k: _at(lm, f, f0 * k) for k in HARMONICS if f0 * k <= F_MAX}
+    own = [k for k in (found.get("harmonics") or list(h)) if k in h]
+    top = max(h[k] for k in own) or 1e-30  # re its strongest own harmonic: the shared ones carry the other part
+    out = {"harmonics_db": {str(k): round(10 * np.log10(v / top + 1e-30), 1) for k, v in h.items()},
+           "side_mid_db": {str(k): round(10 * np.log10((_at(ls, f, f0 * k) + 1e-30) / (v + 1e-30)), 1)
+                           for k, v in h.items()}}
+    out["shared"] = [k for k in h if k not in own]  # the other part plays here too: these levels are uncertain
+    k_top = max(own, key=lambda k: h.get(k, 0.0))
+    first, last = found["bars"][0]
+    seg = mid[int(bar_seconds(grid, first) * sr):int(bar_seconds(grid, last + 1) * sr)]
+    lo, hi = f0 * k_top * 2 ** (-0.5 / 12), f0 * k_top * 2 ** (0.5 / 12)
+    y = ss.sosfiltfilt(ss.butter(4, (lo, hi), btype="band", fs=sr, output="sos"), seg)
+    inst = np.diff(np.unwrap(np.angle(ss.hilbert(y)))) * sr / (2 * np.pi)
+    inst = ss.medfilt(inst, 1001)[sr // 10:-sr // 10] if len(inst) > sr // 2 else inst
+    d = 1200 * np.log2(np.clip(inst, lo, hi) / (f0 * k_top))[::100]
+    d = d - np.mean(d)
+    rate = None
+    if len(d) > 64:
+        fr, pw = ss.welch(d, sr / 100, nperseg=min(len(d), 2048))
+        band = (fr > 0.5) & (fr < 12)
+        rate = float(fr[band][np.argmax(pw[band])]) if band.any() else None
+    out["vibrato"] = {"harmonic": int(k_top), "rate_hz": round(rate, 2) if rate else None,
+                      "depth_cents": round(float(np.percentile(np.abs(d), 90)), 1) if len(d) else None}
+    return out
+
+
+def run(work: str | Path, stem: str = "other", out: str | Path | None = None, log=print) -> dict:
+    """sustained_<stem>.json and midi/<stem>_sustained.mid in the work folder."""
+    import mido
+    import soundfile as sf
+    work = Path(work)
+    a = json.loads((work / "analysis.json").read_text(encoding="utf-8"))
+    x, sr = sf.read(Path(a["source"]["stems"]) / f"{stem}.wav", always_2d=True)
+    g = a["grid"]
+    bar_s = 60 / g["bpm"] * int(g.get("beats_per_bar", 4)) * 4 / int(g.get("beat_unit", 4))
+    n_bars = len(a.get("bars", [])) or int(a["source"]["duration_s"] / bar_s) + 1
+    res = find(x, sr, a["grid"], n_bars)
+    if res["notes"]:
+        res["sound"] = describe(x, sr, a["grid"], res, n_bars)
+    path = Path(out) if out else work / f"sustained_{stem}.json"
+    path.write_text(json.dumps(res, indent=1), encoding="utf-8")
+    if res["notes"]:
+        (work / "midi").mkdir(exist_ok=True)
+        mid = mido.MidiFile(ticks_per_beat=480)
+        tr = mido.MidiTrack()
+        mid.tracks.append(tr)
+        tr.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(a["grid"]["bpm"])))
+        ev = sorted([(n["start_time"], 1, n) for n in res["notes"]] + [(n["start_time"] + n["duration"], 0, n)
+                                                                         for n in res["notes"]], key=lambda e: e[:2])
+        now = 0
+        for at, on, n in ev:
+            tick = int(round(at * 480))
+            kind = "note_on" if on else "note_off"
+            tr.append(mido.Message(kind, note=n["pitch"], velocity=n["velocity"] if on else 0, time=tick - now))
+            now = tick
+        mid.save(work / "midi" / f"{stem}_sustained.mid")
+    if not res["bars"]:
+        res.pop("sound", None)
+    log(f"{stem}: sustained layer in bars {', '.join(f'{a_}-{b}' for a_, b in res['bars']) or 'none'}"
+        f" ({len(res['notes'])} notes) -> {path}")
+    return res

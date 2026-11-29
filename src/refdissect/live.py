@@ -449,7 +449,7 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
               headroom_db: float = 4.0, min_hits: int | None = None, min_clean: float = 0.5,
               min_ncc: float = 0.75, melodic: dict | None = None, min_recur: float = 0.5,
               chokes: bool = False, scale_files: bool = True, live_sr: int | None = None,
-              align_bar1: bool = False) -> dict:
+              align_bar1: bool = False, own_sounds: dict[str, str] | None = None) -> dict:
     """Everything the build needs, decided here so it can be checked first.
 
     A detected sound gets a Drum Rack pad on evidence that it is one:
@@ -545,7 +545,19 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
     48 beats of 0.190 -> 0.240 dB [0.195 -> 0.245]: off.
 
     With align_bar1 (off by default) the plan is then moved onto Live's
-    bars (onto_live_bars), the levels read before, at the song's seconds."""
+    bars (onto_live_bars), the levels read before, at the song's seconds.
+
+    own_sounds (off by default; plan --own-sounds): {template: its own audio
+    file}. A sound nothing in the library matches closely is then played
+    from its template, the median of its hits in the drum stem, instead of
+    being left out. İÇERİYE: the snare (74 hits on the backbeat, NCC 0.72)
+    and a perc (18 hits, 0.49) had no close match and the plan played the
+    hats alone. A template layers.explain found to be an echo (its matched
+    filter repeats another's) plays nothing of its own: İÇERİYE's low-band
+    echo of the backbeat (NCC 0.22, gains 0.05-0.31) took the loudest pad
+    and played every snare a third time. Telling it by its hits instead
+    (most on moments other pads play) left out the snare too, which co-hits
+    with a hat."""
     bpm = analysis["grid"]["bpm"]
     beats_per_second = bpm / 60
     duration = analysis["source"]["duration_s"]
@@ -594,6 +606,18 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
             best = m["top"][0]
             pads[str(note)] = {"template": name, "path": best["path"], **pad_pitch(best), "vol_vel": VOL_VEL,
                                "ncc": best["ncc"], "verdict": m["verdict"], "role": role}
+        elif own_sounds and own_sounds.get(name):
+            # its role is a guess the library did not confirm: no hat pad, which a choke group could cut
+            role = m["role"] if m["role"] in ("kick", "snare") else "perc"
+            if used[role] >= len(PADS[role]):
+                continue
+            if name in (analysis.get("layers") or {}).get("echo", {}):
+                continue  # layers found its filter repeats another template's: no sound to play on its own
+            note = PADS[role][used[role]]
+            used[role] += 1
+            pads[str(note)] = {"template": name, "path": str(own_sounds[name]), "transpose": 0, "detune_cents": 0,
+                               "vol_vel": VOL_VEL, "ncc": None, "verdict": "own sound (its template in the stem)",
+                               "role": role}
         else:
             continue  # nothing in the library is close: left out rather than played wrong
         pad_of[name] = note

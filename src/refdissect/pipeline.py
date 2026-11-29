@@ -845,13 +845,15 @@ def melodic(work: str | Path, stems_dir: str | Path | None = None, min_hz: float
 
 def plan(work: str | Path, stems_dir: str | Path | None = None, log=print, chokes: bool = True,
          live_sr: int | None = None,
-         align_bar1: bool = False) -> dict:
+         align_bar1: bool = False, own_sounds: bool = False) -> dict:
     """plan.json and midi/ from the work folder's analysis (live.make_plan,
     live.write_midi). chokes (on by default): the hat pads in a choke group
     where the drum stem shows closed hats cutting open hats
     (live.choked_hats). align_bar1: moved onto Live's bars where the grid's
     first bar line lies more than live.ALIGN_MS from 0 s (off by default:
-    live.onto_live_bars)."""
+    live.onto_live_bars). own_sounds: a sound the library has nothing close
+    to plays its own template (templates/<name>.wav) instead of being left
+    out (off by default)."""
     from .live import ALIGN_MS, make_plan, write_midi
     work = Path(work)
     analysis = _load(work / "analysis.json")
@@ -860,7 +862,9 @@ def plan(work: str | Path, stems_dir: str | Path | None = None, log=print, choke
     melodic_notes = _load(work / "melodic.json") if (work / "melodic.json").is_file() else None
     p = make_plan(analysis, matches, synth, stems_dir or analysis["source"]["stems"], melodic=melodic_notes,
                   chokes=chokes, live_sr=live_sr,
-                  align_bar1=align_bar1)
+                  align_bar1=align_bar1,
+                  own_sounds={k: str(work / "templates" / f"{k}.wav") for k in analysis["templates"]
+                              if (work / "templates" / f"{k}.wav").is_file()} if own_sounds else None)
     _save(work / "plan.json", p)
     written = write_midi(p, work / "midi")
     tonal = ", ".join(f"{len(t['notes'])} {s}" for s, t in p["tracks"].get("melodic", {}).items())

@@ -56,6 +56,9 @@ SAME_MS = 15  # hits of two templates this close are one moment
 # them on 4 suite beats (full-1, glides-1, layers-1, rolls-1): its hits
 # this close to the main's are those hits
 VIEW_MS = 50
+NCC_GAP = 0.05  # b finds a's hits this much worse than its own (explains: another sound co-hits)
+CO_HIT_R = 0.5  # gains that go together less than this are two sounds (explains)
+CO_HIT_COVER = 0.5  # a's hits are under this share of b's (explains)
 RING_MS = 250  # how long after a hit its template's own ring is looked for (ringing())
 RESIDUAL_BARS = 16  # the residual pass needs 3 hits, or one per this many bars
 START_BANDS = ("hat", "snare", "kick")  # where a template's hits are seen to start (starts_before)
@@ -261,7 +264,11 @@ def likeness(a: Candidate, b: Candidate) -> dict:
     was found in (alike_found, level_db_found)."""
     i, j = pairs(a.times, b.times)
     out = {"shared": len(i), "cover_a": len(i) / max(1, len(a.times)), "cover_b": len(set(j)) / max(1, len(b.times)),
-           "r": None, "same_role": a.role == b.role}
+           "r": None, "same_role": a.role == b.role, "ncc_gap": 0.0}
+    mine = np.unique(j)  # a hit of b two of a's hits pair with counts once, as in cover_b
+    rest = np.setdiff1d(np.arange(len(b.times)), mine)
+    if len(mine) >= 3 and len(rest) >= 3:
+        out["ncc_gap"] = float(np.median(b.ncc[rest]) - np.median(b.ncc[mine]))
     if len(i) >= 6:
         ga, gb = 20 * np.log10(np.maximum(a.gains[i], 1e-6)), 20 * np.log10(np.maximum(b.gains[j], 1e-6))
         if min(np.std(ga), np.std(gb)) >= 0.5:
@@ -288,9 +295,21 @@ def explains(L: dict) -> bool:
     crash on every kick it plays with guesses kick too, and the kick holds
     its low band, but not the crash in the hat band it was found in. Views
     of one hit found in the low band hold its top 14 dB down (low-band
-    onsets line the hits up too loosely for it)."""
+    onsets line the hits up too loosely for it).
+
+    Nor does b hold a sound that co-hits with it: a's hits are few of b's
+    (cover_b < CO_HIT_COVER), their gains do not go together (r <
+    CO_HIT_R) and b finds them NCC_GAP worse than its other hits. İÇERİYE's
+    snare (the backbeat, 74 hits) co-hits with a hat; both guessed hat, and
+    the hat candidate (261 hits) held it through the same-role test at -5.7
+    dB in the snare band: cover_b 0.28, r 0.32, the hat's NCC 0.83 on the
+    backbeat against 0.93 on its own hits. The snare was dropped and the
+    plan put all 262 hits on one hat pad."""
     if L["r"] is not None and L["r"] >= (0.6 if L["same_role"] else 0.8):
         return True
+    if (L["r"] is not None and L["r"] < CO_HIT_R and L["cover_b"] < CO_HIT_COVER
+            and L.get("ncc_gap", 0.0) >= NCC_GAP):
+        return False
     if L["alike"] < 0.6 or L["level_db"] < -6.0:
         return False
     if L["cover_a"] >= 0.8 and L["cover_b"] >= 0.8:

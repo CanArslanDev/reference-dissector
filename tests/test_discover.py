@@ -381,3 +381,21 @@ def test_the_residual_pass_asks_more_of_a_long_song():
     grid = Grid(120.0, 0.0)
     assert [min_hits_for(int(bars * grid.bar * SR), grid, 16) for bars in (16, 72, 96)] == [3, 5, 6]
     assert [min_hits_for(int(bars * grid.bar * SR), grid) for bars in (16, 72, 96)] == [4, 18, 24]
+
+
+
+def test_a_sound_that_co_hits_with_another_is_not_held_by_it():
+    """İÇERİYE's snare candidate (74 hits, the backbeat) against the hat
+    candidate (261 hits, a hat on the backbeat too), as likeness() measured
+    them: both guessed hat, and the same-role test held the snare at -5.67
+    dB in the snare band. Its hits are 28 % of the hat's, their gains go
+    together at r 0.32 and the hat finds them at NCC 0.83 against 0.93 on
+    its own: a sound of its own. A view of one sound (gains together) is
+    still held, and so is a sound the other finds as well as its own hits."""
+    from refdissect.detect import explains
+    snare_by_hat = {"shared": 73, "cover_a": 0.99, "cover_b": 0.28, "r": 0.32, "same_role": True, "ncc_gap": 0.11,
+                    "alike": 0.87, "level_db": -1.6, "alike_found": 0.8, "level_db_found": -5.67}
+    assert not explains(snare_by_hat)
+    assert explains({**snare_by_hat, "r": 0.9})  # the gains move together: one sound
+    assert explains({**snare_by_hat, "ncc_gap": 0.0})  # the hat finds them as well as its own hits
+    assert explains({**snare_by_hat, "cover_b": 0.8})  # most of the hat's hits: the same sound seen again

@@ -1100,3 +1100,42 @@ def test_choke_groups_are_on_by_default_and_off_with_no_chokes(tmp_path, monkeyp
     main(base)
     main(base + ["--no-chokes"])
     assert "plan" not in options[0] and options[1]["plan"] == {"chokes": False}
+
+
+def test_own_sounds_play_what_the_library_lacks(tmp_path):
+    """plan --own-sounds: İÇERİYE's snare and perc had nothing close in the
+    library (NCC 0.72, 0.49) and the plan played the hats alone. With
+    own_sounds such a sound plays its template, on a pad outside the hat
+    pads a choke group could cut; without it, it is left out as before."""
+    hits = [2.0 * k + 0.5 for k in range(16)]
+    own = tmp_path / "sound_1.wav"
+    sf.write(own, np.random.default_rng(2).standard_normal(SR // 4) * 0.3, SR)
+    for role, pad in (("hat", "43"), ("snare", "38")):
+        args = _bars(tmp_path, hits, {"found": "residual"}, {"role": role, "verdict": "no close match", "ncc": 0.6})
+        assert not make_plan(*args, tmp_path)["tracks"]["drums"]["pads"]
+        plan = make_plan(*args, tmp_path, own_sounds={"sound_1": str(own)})
+        pads = plan["tracks"]["drums"]["pads"]
+        assert list(pads) == [pad] and pads[pad]["path"] == str(own) and pads[pad]["transpose"] == 0
+        assert pads[pad]["verdict"].startswith("own sound")
+        assert len(plan["tracks"]["drums"]["notes"]) == 16
+
+
+def test_an_echo_is_no_own_sound_but_a_co_hit_is(tmp_path):
+    """İÇERİYE's low-band echo of the backbeat (NCC 0.22, an echo to
+    layers.explain) had every hit where the hat and snare pads already
+    played: as an own sound it took the loudest pad and played the backbeat
+    a third time. The snare co-hits with the hat as well, on every hit, and
+    plays."""
+    hits = [2.0 * k + 0.5 for k in range(16)]
+    analysis, matches, synth = _bars(tmp_path, hits, {"found": "grid"}, {"role": "snare", "verdict": "same sample"})
+    analysis["templates"]["sound_2"] = {"detected_hits": 16, "clean": 1.0, "found": "grid"}
+    analysis["events"]["sound_2"] = [{"t": t + 0.002, "t_attack": t + 0.002, "gain": 0.1} for t in hits]
+    matches["sound_2"] = {**matches["sound_1"], "role": "hat", "verdict": "no close match", "same_as": None,
+                          "top": [{**matches["sound_1"]["top"][0], "ncc": 0.22}]}
+    own = tmp_path / "sound_2.wav"
+    sf.write(own, np.random.default_rng(3).standard_normal(SR // 4) * 0.3, SR)
+    plan = make_plan(analysis, matches, synth, tmp_path, own_sounds={"sound_2": str(own)})
+    assert [p["template"] for p in plan["tracks"]["drums"]["pads"].values()] == ["sound_1", "sound_2"]
+    analysis["layers"] = {"echo": {"sound_2": 0.964}}
+    plan = make_plan(analysis, matches, synth, tmp_path, own_sounds={"sound_2": str(own)})
+    assert [p["template"] for p in plan["tracks"]["drums"]["pads"].values()] == ["sound_1"]
