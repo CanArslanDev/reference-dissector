@@ -897,6 +897,10 @@ def plan(work: str | Path, stems_dir: str | Path | None = None, log=print, choke
     if full:  # --own-sounds would not help these: no pad of their role is free
         log("  left out, its role's pads all taken: "
             + ", ".join(f"{x['template']} ({x['hits']} hits, {x['role']}?, NCC {x['ncc']:.2f})" for x in full))
+    lv = p["levels"]
+    if "mix_true_peak_db" in lv:
+        log(f"  levels: each track {lv['headroom_db']:g} dB under the stem it replaces, the mix (with the stems it "
+            f"does not replace) at {lv['mix_true_peak_db']:+.1f} dBTP (ceiling {lv['ceiling_db']:g})")
     moved = p.get("align_bar1")
     if moved:
         log(f"  the first bar line, at {moved['first_bar_line_s']} s, "

@@ -517,7 +517,7 @@ def test_the_808_fader_matches_the_stem_where_the_score_reads_the_808(tmp_path, 
     from refdissect.evaluate import estimate_from_plan
     from refdissect.render import render_808
     plan = _kit(tmp_path, kick_in_bass=0.0, under=0.5)
-    t808, bps, head = plan["tracks"]["808"], plan["tempo"] / 60, plan["levels"]["headroom_db"]
+    t808, bps, head = plan["tracks"]["808"], plan["tempo"] / 60, 4.0  # make_plan's headroom_db, before fit_ceiling
     shot = sf.read(t808["sample_path"], dtype="float32")[0]
     short = {**t808, "notes": [{**n, "duration": 0.2 * bps} for n in t808["notes"]]}
     bass = 0.5 * render_808(short, shot, 4 * SR, bps, None, True, 1.0, "live")
@@ -701,7 +701,8 @@ def test_the_pads_make_up_what_the_drum_fader_cannot(tmp_path):
     0 dB already, 4.1 dB under."""
     plan = _kit(tmp_path, kick_in_bass=0.0, stem_gain=25.0)
     pads = plan["tracks"]["drums"]["pads"]
-    assert plan["levels"]["drums_track_db"] == 6.0
+    cut = plan["levels"]["headroom_db"] - 4.0  # fit_ceiling's, every fader alike: the mix of such stems is loud
+    assert plan["levels"]["drums_track_db"] == pytest.approx(6.0 - cut, abs=1e-9)
     assert pads["36"]["volume_db"] == 0.0 and pads["42"]["volume_db"] == pytest.approx(-15.9, abs=0.2)
 
 
@@ -1043,7 +1044,8 @@ def test_a_pads_volume_goes_as_a_number(tmp_path):
 def test_live_sr_reaches_the_plan_and_every_level_reading(tmp_path, monkeypatch):
     """plan --live-sr: the command passes the rate to pipeline.plan, the plan
     carries it, and estimate_levels reads every pad through Simpler's
-    resampler at it (pad_shot), in the unity drum track and in pad_levels;
+    resampler at it (pad_shot), in the unity drum track, in pad_levels and
+    in the planned mix fit_ceiling measures;
     without it, pad_levels reads ideally and the unity track never asks."""
     from refdissect import live, pipeline
     from refdissect.cli import main
@@ -1068,10 +1070,11 @@ def test_live_sr_reaches_the_plan_and_every_level_reading(tmp_path, monkeypatch)
     analysis, matches, synth = _fixture(tmp_path)
     plan = make_plan(analysis, matches, synth, tmp_path, live_sr=48000)
     assert plan["live_sr"] == 48000
-    assert {name for name, _ in calls} == {"_unity_drums", "pad_levels"} and {sr for _, sr in calls} == {48000}
+    assert ({name for name, _ in calls} == {"_unity_drums", "pad_levels", "planned_mix"}
+            and {sr for _, sr in calls} == {48000})
     calls.clear()
     assert "live_sr" not in make_plan(analysis, matches, synth, tmp_path)
-    assert {name for name, _ in calls} == {"pad_levels"} and {sr for _, sr in calls} == {None}
+    assert {name for name, _ in calls} == {"pad_levels", "planned_mix"} and {sr for _, sr in calls} == {None}
 
 
 def test_choke_groups_are_on_by_default_and_off_with_no_chokes(tmp_path, monkeypatch):
@@ -1239,3 +1242,46 @@ def test_a_sound_whose_pads_are_full_is_listed(tmp_path):
     logged = []
     pipeline.plan(work, stems_dir=tmp_path, log=logged.append)
     assert logged[1] == "  left out, its role's pads all taken: sound_6 (10 hits, snare?, NCC 0.97)"
+
+
+def _mix_true_peak(plan, tmp_path, n):
+    """The planned mix measured apart from fit_ceiling: render_plan's drum and
+    808 tracks (at their faders) and the stem the plan does not replace
+    (other) at stems_track_db, its true peak 4x oversampled (dBTP)."""
+    from scipy.signal import resample_poly
+
+    from refdissect.render import render_plan
+    m = render_plan(plan, tmp_path / "mix", n_samples=n)
+    mix = sf.read(tmp_path / "mix" / m["drums"], dtype="float64")[0][:n]
+    mix = mix + sf.read(tmp_path / "mix" / m["tracks"]["808"], dtype="float64")[0][:n]
+    mix = mix + 10 ** (plan["levels"]["stems_track_db"] / 20) * sf.read(tmp_path / "other.wav")[0][:n]
+    return 20 * np.log10(np.abs(resample_poly(mix, 4, 1)).max())
+
+
+def test_the_planned_mix_keeps_its_headroom_under_the_ceiling(tmp_path):
+    """Item 15 (İÇERİYE): each track headroom_db under the stem it replaces
+    is not enough when the stems come from a limited master (near 0 dBFS)
+    and our parts are not limited: İÇERİYE's plan summed with the stems it
+    does not replace peaked +0.85 dBTP. Every fader goes as much lower as
+    keeps that mix under -6 dBTP, the balance between the tracks kept, the
+    cut added to headroom_db; a mix already under it is not raised."""
+    from refdissect.live import MIX_CEILING_DB
+    analysis, matches, synth = _fixture(tmp_path)
+    n = 4 * SR
+    rng = np.random.default_rng(2)
+    for stem in ("drums", "bass", "other"):  # a master's stems: each peaks near full scale
+        sf.write(tmp_path / f"{stem}.wav", np.clip(rng.standard_normal(n) * 0.3, -0.99, 0.99), SR, subtype="FLOAT")
+    free = make_plan(analysis, matches, synth, tmp_path, ceiling_db=None)
+    plan = make_plan(analysis, matches, synth, tmp_path)
+    assert _mix_true_peak(free, tmp_path, n) > MIX_CEILING_DB  # 4 dB under each stem: over the ceiling
+    lv, lv0 = plan["levels"], free["levels"]
+    cut = lv["headroom_db"] - lv0["headroom_db"]
+    assert cut > 0
+    for key in ("drums_track_db", "808_track_db", "stems_track_db"):
+        assert lv[key] == pytest.approx(lv0[key] - cut, abs=1e-9)  # the balance kept
+    assert _mix_true_peak(plan, tmp_path, n) == pytest.approx(lv["mix_true_peak_db"], abs=0.02)
+    assert MIX_CEILING_DB - 0.1 <= lv["mix_true_peak_db"] <= MIX_CEILING_DB
+    for stem in ("drums", "bass", "other"):  # quiet stems: nothing to cut, the plan as before
+        sf.write(tmp_path / f"{stem}.wav", rng.standard_normal(n) * 0.003, SR, subtype="FLOAT")
+    quiet = make_plan(analysis, matches, synth, tmp_path)
+    assert quiet["levels"]["headroom_db"] == 4.0 and quiet["levels"]["mix_true_peak_db"] < MIX_CEILING_DB

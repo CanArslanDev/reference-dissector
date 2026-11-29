@@ -155,6 +155,12 @@ RECUR_MS, RECUR_BARS = 6.0, 8
 # kick files hold under LOW_SHARE, 32 under 0.80 and 8 under KICK_SHARE)
 LEVEL_MS, LOW_SHARE, KICK_SHARE = 50.0, 0.85, 0.6
 FADER_DB = 6.0  # a Live track fader's top: build_spec and render.fader_db cap the plan's faders there
+# The planned mix (the built tracks and the reference stems they do not replace, at their faders) peaks at most
+# MIX_CEILING_DB true peak (4x oversampled, TP_OVERSAMPLE), headroom before the user's own master (fit_ceiling):
+# the stems are cut from a limited master, and our parts are not limited, so headroom_db alone does not keep the sum
+# under full scale (İÇERİYE, 4 dB under every stem: +0.85 dBTP)
+MIX_CEILING_DB, TP_OVERSAMPLE = -6.0, 4
+MIX_FADE_MS = 5.0  # a cut hit's fade, as render.render_plan fades it (its fade_ms)
 # a sound whose hits clear of every other sound's (by CLEAR_MS) number CLEAR_HITS or more, agree within CLEAR_IQR_DB
 # (their interquartile range) and read more than CLEAR_GAP_DB under all its hits is read on those (pad_levels)
 CLEAR_MS, CLEAR_HITS, CLEAR_IQR_DB, CLEAR_GAP_DB = 50.0, 3, 3.0, 6.0
@@ -477,7 +483,8 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
               headroom_db: float = 4.0, min_hits: int | None = None, min_clean: float = 0.5,
               min_ncc: float = 0.75, melodic: dict | None = None, min_recur: float = 0.5,
               chokes: bool = False, scale_files: bool = True, live_sr: int | None = None,
-              align_bar1: bool = False, own_sounds: dict[str, str] | None = None) -> dict:
+              align_bar1: bool = False, own_sounds: dict[str, str] | None = None,
+              ceiling_db: float | None = MIX_CEILING_DB) -> dict:
     """Everything the build needs, decided here so it can be checked first.
 
     A detected sound gets a Drum Rack pad on evidence that it is one:
@@ -574,6 +581,10 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
 
     With align_bar1 (off by default) the plan is then moved onto Live's
     bars (onto_live_bars), the levels read before, at the song's seconds.
+    With ceiling_db (MIX_CEILING_DB by default; None: off), every fader goes
+    as much lower as keeps the planned mix, the reference stems it does not
+    replace included, under that true peak (fit_ceiling), the cut added to
+    headroom_db.
 
     own_sounds (off by default; plan --own-sounds): {template: its own audio
     file}. A sound nothing in the library matches closely is then played
@@ -730,6 +741,8 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
     plan["levels"] = estimate_levels(plan, analysis, headroom_db)
     if scale_files:
         scale_files_to_full(plan)
+    if ceiling_db is not None:
+        fit_ceiling(plan, int(analysis["source"]["duration_s"] * SR), ceiling_db)
     if align_bar1:
         onto_live_bars(plan, analysis)
     return plan
@@ -815,6 +828,85 @@ def scale_files_to_full(plan: dict) -> None:
         pad["volume_db"] = min(0.0, volume) + 0.0
         if k in hot:
             pad["file_db"] = round(hot[k] + max(0.0, volume), 1) + 0.0
+
+
+def true_peak_db(x: np.ndarray, oversample: int = TP_OVERSAMPLE) -> float:
+    """x's true peak (dBFS): its sample peak oversampled `oversample` times
+    (polyphase), per channel of an (n, channels) or (n,) array."""
+    from scipy.signal import resample_poly
+    x = np.asarray(x, np.float64)
+    x = x[:, None] if x.ndim == 1 else x
+    peak = max((float(np.abs(resample_poly(x[:, c], oversample, 1)).max()) for c in range(x.shape[1])
+                if len(x)), default=0.0)
+    return 20 * math.log10(max(peak, 1e-12))
+
+
+def planned_mix(plan: dict, n: int) -> np.ndarray:
+    """The plan's mix (n, 2) at its faders: the drum track (each pad at its
+    Volume and file_db, Live's velocity law, the drum fader), the 808 track
+    (its fader) and every reference stem the plan builds nothing for, in
+    stereo, at stems_track_db (the replicas' REF tracks; a muted one too,
+    since the user may play it: vocals). A stem is replaced by the drum
+    track where it has pads, the bass stem by the 808 where it plays a
+    one-shot. Each part as render.render_plan plays it (a pad's file from
+    its start_s, not trimmed to its onset: the sum's peaks hang on where
+    the parts' peaks fall)."""
+    from .render import fader_db
+    out = np.zeros((n, 2), np.float64)
+    drums = plan["tracks"]["drums"]
+    replaced = set()
+    if drums["pads"]:
+        shots, settings = {}, {}
+        for note, pad in drums["pads"].items():
+            s = settings[str(note)] = pad_settings(pad)
+            try:
+                shots[str(note)] = pad_shot(pad["path"], s["start_s"], s["transpose"] + s["detune_cents"] / 100,
+                                            plan.get("live_sr"))
+            except (OSError, RuntimeError):
+                continue
+        hits = pad_hits(plan, shots, settings)  # at the drum fader
+        for key, x in shots.items():
+            out[:, 0] += pad_track(x, [h for h in hits if h["pad"] == key], n, samples(MIX_FADE_MS))
+        out[:, 1] = out[:, 0]
+        replaced.add("drums")
+    t808 = plan["tracks"].get("808") or {}
+    if "sample_path" in t808 and t808.get("notes"):
+        shot = read(t808["sample_path"])
+        out += render_808(t808, shot, n, plan["tempo"] / 60, None, True, 10 ** (fader_db(plan, "808") / 20),
+                          "live")[:n, None]
+        replaced.add("bass")
+    g = 10 ** (min(FADER_DB, plan["levels"].get("stems_track_db", -plan["levels"].get("headroom_db", 0.0))) / 20)
+    for stem, info in plan.get("stems", {}).items():
+        if stem in replaced:
+            continue
+        x = read(info["path"], stereo=True).T[:n]
+        x = np.repeat(x, 2, axis=1) if x.shape[1] == 1 else x[:, :2]
+        out[:len(x)] += g * x
+    return out
+
+
+def fit_ceiling(plan: dict, n: int, ceiling_db: float = MIX_CEILING_DB) -> None:
+    """Every fader of the plan (drums, 808, the stems' and the melodic
+    tracks') as much lower as keeps the planned mix (planned_mix) under
+    ceiling_db true peak, in steps of 0.1 dB; the balance stays, and the
+    cut goes into headroom_db, so a render undone by headroom_db (the
+    suite's level scores, check-rebuild) reads what it read before. Never
+    raises a fader. levels gets mix_true_peak_db (after the cut) and
+    ceiling_db. estimate_levels puts each track headroom_db under the stem
+    it replaces, but the stems come from a limited master and our parts
+    are not limited: İÇERİYE's plan at 4 dB under the stems peaked +0.85
+    dBTP (the first replica built by hand from the stems clipped at +2.3)."""
+    levels = plan["levels"]
+    peak = true_peak_db(planned_mix(plan, n))
+    cut = max(0.0, math.ceil(round((peak - ceiling_db) * 10, 6)) / 10)
+    if cut > 0:
+        head = levels.get("headroom_db", 0.0)
+        for key in ("drums_track_db", "808_track_db", "stems_track_db"):  # one missing follows -headroom_db
+            if key in levels:  # from where the fader plays (capped at FADER_DB), so the cut is heard whole
+                levels[key] = round(min(FADER_DB, levels[key]) - cut, 1) + 0.0
+        levels["headroom_db"] = round(head + cut, 1)
+        peak -= cut
+    levels["mix_true_peak_db"], levels["ceiling_db"] = round(peak, 2), ceiling_db
 
 
 def _backbone(info: dict, m: dict | None, clean: float, least: int) -> bool:
