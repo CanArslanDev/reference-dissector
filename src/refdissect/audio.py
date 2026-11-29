@@ -4,6 +4,9 @@ everything else is built on. All analysis runs on mono float32 at 44.1 kHz."""
 from __future__ import annotations
 
 import functools
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -34,9 +37,57 @@ def samples(ms: float) -> int:
 PRE = samples(5)  # windows start this long before an onset
 
 
+def readable(path: str | Path) -> bool:
+    """Whether libsndfile opens the file (WAV, FLAC, AIFF, OGG, MP3: not
+    .m4a/AAC, "Format not recognised" on İÇERİYE's .m4a)."""
+    try:
+        sf.info(str(path))
+        return True
+    except sf.LibsndfileError:
+        if not Path(path).is_file():
+            raise
+        return False
+
+
+def decode(path: str | Path, out: str | Path) -> dict:
+    """A file libsndfile cannot open, decoded by ffmpeg to a 32-bit float WAV
+    at its own rate and channels (float: an AAC decode goes over full scale, İÇERİYE's .m4a to 1.111,
+    which 16-bit would clip), without metadata so the same ffmpeg writes the
+    same bytes. Returns what made it, for the provenance."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError(f"{path}: libsndfile cannot read this format and ffmpeg is not on PATH; install ffmpeg "
+                           "(brew install ffmpeg) or convert the file to WAV or FLAC")
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # absolute paths: ffmpeg reads an output named "-o/decoded/-dash.wav" as an option
+    r = subprocess.run([ffmpeg, "-v", "error", "-nostdin", "-y", "-i", str(Path(path).absolute()), "-map", "0:a:0",
+                        "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact",
+                        "-c:a", "pcm_f32le", str(out.absolute())], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"{path}: ffmpeg could not decode it: {r.stderr.strip()[-500:]}")
+    v = subprocess.run([ffmpeg, "-version"], capture_output=True, text=True).stdout.split("\n")[0]
+    return {"path": str(path), "decoder": v.split(" Copyright")[0].strip()}
+
+
+def native(path: str | Path) -> tuple[np.ndarray, int]:
+    """sf.read(path, always_2d=True) (float64, the file's rate), through
+    ffmpeg for a file libsndfile cannot open."""
+    if readable(path):
+        return sf.read(str(path), always_2d=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        decode(path, Path(tmp) / "decoded.wav")
+        return sf.read(str(Path(tmp) / "decoded.wav"), always_2d=True)
+
+
 def read(path: str | Path, seconds: float | None = None, offset: float = 0.0,
          stereo: bool = False) -> np.ndarray:
-    """Audio as float32 at SR: mono (channels averaged) or (channels, n)."""
+    """Audio as float32 at SR: mono (channels averaged) or (channels, n).
+    A file libsndfile cannot open (.m4a) is decoded by ffmpeg first."""
+    if not readable(path):
+        with tempfile.TemporaryDirectory() as tmp:
+            decode(path, Path(tmp) / "decoded.wav")
+            return read(Path(tmp) / "decoded.wav", seconds, offset, stereo)
     info = sf.info(str(path))
     start = int(offset * info.samplerate)
     frames = -1 if seconds is None else int(seconds * info.samplerate) + 1

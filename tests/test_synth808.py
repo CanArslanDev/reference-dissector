@@ -245,6 +245,33 @@ def test_a_one_shot_on_the_template_s_periods_sounds_as_it_at_any_length():
     assert plain.min() > 30 and plain.max() - plain.min() > 40
 
 
+def test_the_one_shots_carry_no_dc_from_the_drive():
+    """İÇERİYE's fitted voice (drive 7.76, asym -0.022): the drive less its
+    value at silence held its offset through the loud part, and the
+    one-shot fit-808 wrote averaged 0.103 over whole periods in 30-300 ms
+    (0.014 over the file; 0.0025 and -0.0005 now). The one-shots (one_shot, tracked_shot) are made
+    less the DC the drive adds at each level of the envelope: the same
+    pitch, peak and harmonics; the fit's voice (voice()) is left as it was."""
+    from refdissect.describe import harmonics
+    from refdissect.synth808 import tracked_shot
+    p = Params(f_end_hz=35.0349, f_start_hz=119.9659, glide_ms=25.7718, decay_s=0.209, attack_ms=0.5461,
+               drive=7.7614, asym=-0.0221, phase=2.0471)
+
+    def dc(y, f):  # the mean over each settled period, 150 ms to 1 s
+        k = int(round(SR / f))
+        return float(np.mean(np.convolve(y[int(0.15 * SR):SR], np.ones(k) / k, mode="valid")))
+    fitted = voice(p, 3.0, 34.89)
+    shot = one_shot(p, 34.89)
+    assert dc(fitted, 34.89) > 0.02 and abs(dc(shot, 34.89)) < 0.003  # 0.035 and 0.000001
+    assert abs(20 * np.log10(np.max(np.abs(shot))) + 1.0) < 0.05
+    assert abs(_zero_crossing_hz(shot[int(0.3 * SR):SR]) - _zero_crossing_hz(fitted[int(0.3 * SR):SR])) < 0.05
+    assert np.max(np.abs(harmonics(shot, 34.89) - harmonics(fitted, 34.89))) < 0.5
+    held = Params(**{**HELD.__dict__, "drive": 7.76, "asym": -0.022})
+    _, f0, _, kept = _held()
+    y, info = tracked_shot(held, f0, kept, f0)
+    assert dc(voice(held, 1.5), f0) > 0.1 and info["read_as_template"] and abs(dc(y, f0)) < 0.003  # 0.126, -0.0002
+
+
 def test_fit_808_writes_its_one_shot_on_the_template_s_periods(tmp_path):
     """fit_808 reads bass808.json's template curve: its one-shot follows the
     template's periods (synth808.json pitch_track) and reads as the curve,

@@ -219,8 +219,9 @@ def test_live_build_builds_the_plan(live, tmp_path):
     state = sim.state()
     assert {k: state[k] for k in ("tempo", "signature", "loop", "locators", "selected_track")} == {
         "tempo": 140, "signature": "4/4", "loop": {"length": 16, "on": False, "start": 0},
-        "locators": [{"name": "A (1)", "time": 0}, {"name": "B (3)", "time": 8}], "selected_track": "808 (synth)"}
-    stems = {s: plan["stems"][s]["path"] for s in plan["stems"]}
+        "locators": [{"name": "A (1)", "time": 0}, {"name": "B (3)", "time": 8}],  # 0.053, 8.053 lowered
+        "selected_track": "808 (synth)"}
+    stems ={s: plan["stems"][s]["path"] for s in plan["stems"]}
     assert played(state) == the_set(plan, {
         "808 (synth)": [clip("808", 16, [[24, 0, 1.5, 115], [27, 4, 1, 100]])],
         "Drums (library)": [clip("Drums", 16, [[36, 0, 0.25, 100], [42, 0.5, 0.25, 100], [38, 1, 0.25, 100],
@@ -389,6 +390,86 @@ def test_a_plan_moved_onto_lives_bars(live, tmp_path):
                   dtype="float64")[0]
     a = int(round((4.0 - 3.947) / bps * SR))
     assert np.array_equal(cut, source[a:a + int(round(8.0 / bps * SR))])
+
+
+def _arming_live(monkeypatch, armed: list[int], renamed: dict[int, str] | None = None):
+    """B._server as it is, but with Live 12.4.16's arming: a device landing
+    on a MIDI track that has none arms it and disarms the others, so after
+    build_tracks (ableton-live-mcp 2.4.2, whose fake does not) the last
+    MIDI track built is armed; here that track and the user's armed ones
+    (armed, by index) are armed right after build_from_blueprint. renamed:
+    the user's tracks named so before the build."""
+    real = B._server()
+
+    def lom_set(index: int, prop: str, value):
+        return real.call_tool("lom_set_property", {"path": f"live_set tracks {index}", "property": prop,
+                                                   "value": value})
+
+    class Arming:
+        async def call_tool(self, name, args):
+            if name == "build_from_blueprint":
+                for index, new in (renamed or {}).items():
+                    await lom_set(index, "name", new)
+            out = await real.call_tool(name, args)
+            if name == "build_from_blueprint":
+                for index in armed:
+                    await lom_set(index, "arm", True)
+            return out
+
+    monkeypatch.setattr(B, "_server", Arming)
+
+
+def test_no_track_is_left_armed(live, tmp_path, monkeypatch):
+    """After live-build in Live 12.4.16 the muted "vocals (notes)" track,
+    the last MIDI track built, was armed (İÇERİYE, 2026-11-29; every suite
+    build of 2026-11-18). live-build disarms a track this build made that
+    Live left armed, says so (disarmed), and leaves the arm of a track it
+    did not make as it was, also one of the user's named as a track of the
+    blueprint ("other (notes)", empty, which build_from_blueprint accepts
+    in the set; picked by name, it was disarmed too)."""
+    plan, work = a_plan(tmp_path)
+    sim = live()
+    # the set: the user's "other (notes)" (0) and 2-MIDI (1), then 808, Drums, other (notes) (4), the stems
+    _arming_live(monkeypatch, [4, 0], renamed={0: "other (notes)"})
+    logged = []
+    report = asyncio.run(B.build(work, log=logged.append))
+    arms = [(t["name"], t["arm"]) for t in sim.state()["tracks"]]
+    assert arms[0] == ("other (notes)", True) and arms[4] == ("other (notes)", False)
+    assert [i for i, (_, a) in enumerate(arms) if a] == [0]
+    assert report["disarmed"] == ["other (notes)"] and report["ok"] is True
+    assert sum(line.startswith("disarmed 'other (notes)'") for line in logged) == 1
+    assert sim.state()["selected_track"] == "808 (synth)"
+
+
+def test_a_user_track_named_808_is_not_selected(live, tmp_path, monkeypatch):
+    """The 808's track selected after the build is the one it made, not an
+    empty track of the user's of that name before it."""
+    plan, work = a_plan(tmp_path)
+    sim = live()
+    _arming_live(monkeypatch, [], renamed={1: "808 (synth)"})
+    report = asyncio.run(B.build(work, log=lambda _: None))
+    state = sim.state()
+    assert [t["name"] for t in state["tracks"]][1:3] == ["808 (synth)", "808 (synth)"]
+    assert report["ok"] is True and "disarmed" not in report
+    selected = asyncio.run(B._server().call_tool("lom_get_object", {"path": "live_set view selected_track",
+                                                                    "properties": ["devices"]}))
+    assert "Simpler" in "".join(getattr(c, "text", "") for c in selected.content)
+
+
+def test_a_plan_built_in_turkish(live, tmp_path):
+    """live-build --lang tr: the tracks named in Turkish, the report clean
+    (the 808's voices and every sample read back in those names) and the
+    808's track ("808") selected."""
+    plan, work = a_plan(tmp_path)
+    sim = live()
+    report = asyncio.run(B.build(work, log=lambda _: None, lang="tr"))
+    state = sim.state()
+    assert [t["name"] for t in state["tracks"]] == ["1-MIDI", "2-MIDI", "808", "Davul", "Diğer (nota)",
+                                                    "Referans Davul", "Referans Bas", "Referans Diğer",
+                                                    "Referans Vokal"]
+    assert state["selected_track"] == "808"
+    assert report["ok"] is True and report["samples_checked"] == 4 and "wrong_samples" not in report
+    assert report["808_voices"] == {"want": 1, "live": 1, "same": True} and report["volumes_held"] == 3
 
 
 def test_the_server_is_imported_with_the_full_profile():

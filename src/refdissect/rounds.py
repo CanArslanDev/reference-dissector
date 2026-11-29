@@ -14,13 +14,13 @@ import json
 from pathlib import Path
 
 import numpy as np
-import soundfile as sf
 
+from .audio import native
 from .listening import ab_file
 
 
 def _read(path: str | Path, span: tuple[float, float] | None) -> tuple[np.ndarray, int]:
-    x, sr = sf.read(path, always_2d=True)
+    x, sr = native(path)  # the reference may be the song as given (.m4a)
     if span:
         x = x[int(span[0] * sr):int(span[1] * sr)]
     return x, sr

@@ -845,7 +845,7 @@ def melodic(work: str | Path, stems_dir: str | Path | None = None, min_hz: float
 
 def plan(work: str | Path, stems_dir: str | Path | None = None, log=print, chokes: bool = True,
          live_sr: int | None = None,
-         align_bar1: bool = False, own_sounds: bool = False) -> dict:
+         align_bar1: bool = False, own_sounds: bool = False, lang: str = "en") -> dict:
     """plan.json and midi/ from the work folder's analysis (live.make_plan,
     live.write_midi). chokes (on by default): the hat pads in a choke group
     where the drum stem shows closed hats cutting open hats
@@ -853,8 +853,12 @@ def plan(work: str | Path, stems_dir: str | Path | None = None, log=print, choke
     first bar line lies more than live.ALIGN_MS from 0 s (off by default:
     live.onto_live_bars). own_sounds: a sound the library has nothing close
     to plays its own template (templates/<name>.wav) instead of being left
-    out (off by default)."""
-    from .live import ALIGN_MS, make_plan, write_midi
+    out (off by default); one left out is logged, with its hits (the plan's
+    drums.left_out). lang: the language the plan's tracks are named in when
+    built (live.TRACK_NAMES; kept as the plan's "lang" where it is not
+    English, so an English plan is what it was)."""
+    from .live import ALIGN_MS, make_plan, plan_lang, write_midi
+    plan_lang({}, lang)  # an unknown language stops here, before any work
     work = Path(work)
     analysis = _load(work / "analysis.json")
     matches = _load(work / "matches.json") if (work / "matches.json").is_file() else {}
@@ -865,12 +869,25 @@ def plan(work: str | Path, stems_dir: str | Path | None = None, log=print, choke
                   align_bar1=align_bar1,
                   own_sounds={k: str(work / "templates" / f"{k}.wav") for k in analysis["templates"]
                               if (work / "templates" / f"{k}.wav").is_file()} if own_sounds else None)
+    if lang != "en":
+        p["lang"] = lang
     _save(work / "plan.json", p)
     written = write_midi(p, work / "midi")
     tonal = ", ".join(f"{len(t['notes'])} {s}" for s, t in p["tracks"].get("melodic", {}).items())
     log(f"plan: {len(p['tracks']['drums']['notes'])} drum notes on {len(p['tracks']['drums']['pads'])} pads, "
         f"{len(p['tracks']['808']['notes'])} 808 notes" + (f", notes: {tonal}" if tonal else "")
         + f"; MIDI: {', '.join(str(w) for w in written)}")
+    # İÇERİYE: "262 drum notes on 1 pads", and nothing said of the snare (74 hits) and perc (18) left out
+    left = p["tracks"]["drums"].get("left_out") or []
+    far = [x for x in left if x.get("reason", "no close match") == "no close match"]
+    full = [x for x in left if x.get("reason") == "pads full"]
+    if far:
+        log("  left out, nothing in the library close: "
+            + ", ".join(f"{x['template']} ({x['hits']} hits, {x['role']}?, NCC {x['ncc']:.2f})" for x in far)
+            + ("" if own_sounds else "; plan --own-sounds plays such a sound from its own template"))
+    if full:  # --own-sounds would not help these: no pad of their role is free
+        log("  left out, its role's pads all taken: "
+            + ", ".join(f"{x['template']} ({x['hits']} hits, {x['role']}?, NCC {x['ncc']:.2f})" for x in full))
     moved = p.get("align_bar1")
     if moved:
         log(f"  the first bar line, at {moved['first_bar_line_s']} s, "

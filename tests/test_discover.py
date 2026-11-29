@@ -399,3 +399,66 @@ def test_a_sound_that_co_hits_with_another_is_not_held_by_it():
     assert explains({**snare_by_hat, "r": 0.9})  # the gains move together: one sound
     assert explains({**snare_by_hat, "ncc_gap": 0.0})  # the hat finds them as well as its own hits
     assert explains({**snare_by_hat, "cover_b": 0.8})  # most of the hat's hits: the same sound seen again
+
+
+@pytest.mark.parametrize("gain", [0.12, 0.05])
+def test_a_snare_on_a_hat_is_reported_a_snare(kit, gain):
+    """İÇERİYE's backbeat snare plays on a hat every time: the energy its
+    hits add was 0.66 above 5 kHz, its role guess was "hat", the library
+    named nothing (perc at NCC 0.72) and the plan gave it a perc pad.
+    Beyond its hat (what the hat adds where it plays alone taken off), 0.25
+    of it lies from 150 to 1500 Hz, where a hat adds nothing. Here a snare
+    with a 190 Hz body on beats 2 and 4, each on a hat 7.5 (0.12) or 18
+    (0.05) times louder: the energy says hat; heard beyond the hat it is a
+    snare, also at 0.05, where what its hits add holds 0.08 from 150 to
+    1500 Hz and the rule before (0.15 of that, hat or not) kept it a hat.
+    Without the hat to read it against it keeps the energy's role, and the
+    hats (whose hits are not on the snare's) and the kick keep theirs."""
+    from refdissect.detect import heard_role, new_energy_role
+    sounds = {**kit, "snare": burst(8, 250, 150, 9000, 60, tone_hz=190.0)}
+    step = 60 / 100 / 4
+    x = np.random.default_rng(9).standard_normal(int(14 * SR)).astype(np.float32) * 0.003
+    at = {"kick": [], "snare": [], "hat": []}
+    for b in range(5):
+        for s in range(16):
+            a = int(round((0.03 + (b * 16 + s) * step) * SR))
+            for name, steps, level in (("hat", range(0, 16, 2), 0.9), ("snare", (4, 12), gain), ("kick", (0,), 0.8)):
+                if s in steps:
+                    x[a:a + len(sounds[name])] += level * sounds[name]
+                    at[name].append(a)
+
+    def group(starts):
+        return Group(members=[(a, 0, 1.0, 1.0, 1.0) for a in starts])
+    hats, snare = group(at["hat"]), group(at["snare"])
+    assert new_energy_role(x, snare)[0] == "hat"
+    assert heard_role(x, snare, [hats]) == "snare"
+    assert heard_role(x, snare) == "hat"
+    assert heard_role(x, hats, [snare]) == "hat"
+    assert heard_role(x, group(at["kick"]), [hats]) == "kick"
+
+
+def test_a_layer_on_every_snare_hit_does_not_hide_the_hat_under_it():
+    """A hat-like layer 1 ms after every snare hit co-hits more than the hat
+    (which skips one) but has no hit of its own: it was picked to read
+    against and the snare stayed a hat; the hat is read instead."""
+    from refdissect.detect import Group, heard_role
+    G = lambda st: Group(members=[(a, 0, 1., 1., 1.) for a in st])  # noqa: E731
+    snare = burst(8, 250, 150, 9000, 60, tone_hz=190.0)
+    hat = burst(3, 80, 6000, 16000, 15)
+    shk = burst(5, 60, 7000, 16000, 10)
+    step = 60 / 100 / 4
+    x = np.random.default_rng(9).standard_normal(int(14 * SR)).astype(np.float32) * 0.003
+    at = {"hat": [], "snare": [], "shk": []}
+    for b in range(5):
+        for s in range(16):
+            a = int(round((0.03 + (b * 16 + s) * step) * SR))
+            if s % 2 == 0 and not (b == 0 and s == 4):
+                x[a:a + len(hat)] += 0.9 * hat
+                at["hat"].append(a)
+            if s in (4, 12):
+                x[a:a + len(snare)] += 0.12 * snare
+                at["snare"].append(a)
+                x[a + 44:a + 44 + len(shk)] += 0.5 * shk
+                at["shk"].append(a + 44)
+    assert heard_role(x, G(at["snare"]), [G(at["hat"])]) == "snare"
+    assert heard_role(x, G(at["snare"]), [G(at["shk"]), G(at["hat"])]) == "snare"

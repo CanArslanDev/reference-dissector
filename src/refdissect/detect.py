@@ -63,6 +63,8 @@ RING_MS = 250  # how long after a hit its template's own ring is looked for (rin
 RESIDUAL_BARS = 16  # the residual pass needs 3 hits, or one per this many bars
 START_BANDS = ("hat", "snare", "kick")  # where a template's hits are seen to start (starts_before)
 ROLE_BAND = {"kick": "low", "snare": "snare", "hat": "hat"}  # where a guessed role's sound is compared
+SNARE_MID = 0.15  # a "hat" on a hat that adds this share from 150 to 1500 Hz beyond it is a snare (heard_role)
+COHIT = 0.8  # a "hat" with this share of its hits on a hat candidate's is read beyond that hat (heard_role)
 RESIDUAL_MS = 10  # an onset this close to a template's hit is explained by it
 # How far before an onset-strength peak its start is looked for: a kick's
 # body peaks in the low band 30-32 ms after its click when it comes late
@@ -72,7 +74,8 @@ LOOK_BACK_MS = {"low": 45, "kick": 45, "snare": 30, "hat": 30}
 @dataclass
 class Template:
     """A sound that repeats: name (sound_1 has the most hits), role (a guess
-    from the energy its hits add; matching against a library decides), band
+    from the energy its hits add, heard_role; matching against a library
+    decides), band
     (where it was found, and where it is detected), its hits lined up
     (MAX_MS long; averaged, the median in the hat band), the grid slots of
     those hits, and attack_s: seconds from the start of `audio` to where the
@@ -119,15 +122,16 @@ def new_energy_role(x: np.ndarray, g: Group, gap_ms: float = 10, span_ms: float 
     spectrum of the span after each onset minus the span before it (an 808
     ringing under a snare is there before the snare too, so it cancels out),
     as the median over the hits of the share each adds below 150 Hz and
-    above 5 kHz. Summed over the hits instead, the kicks under a third of
-    the hats decided: a hat template of a v1 beat read as a kick (0.87 of
-    the energy below 150 Hz, 0.00 for the median hit). Only a guess: bright
-    snares and dull hats overlap; the library decides."""
+    above 5 kHz (and from 150 to 1500 Hz: mid). Summed over
+    the hits instead, the kicks under a third of the hats decided: a hat
+    template of a v1 beat read as a kick (0.87 of the energy below 150 Hz,
+    0.00 for the median hit). Only a guess: bright snares and dull hats
+    overlap; the library decides."""
     span, gap = samples(span_ms), samples(gap_ms)
     n = 1 << (span - 1).bit_length()
     f = np.fft.rfftfreq(n, 1 / SR)
     win = np.hanning(span)
-    low, high = [], []
+    low, mid, high = [], [], []
     for s, lag, _sign, _gain, _ in g.members:
         a = s - lag
         if a - gap - span < 0 or a + span > len(x):
@@ -137,8 +141,9 @@ def new_energy_role(x: np.ndarray, g: Group, gap_ms: float = 10, span_ms: float 
         added = np.maximum(after - before, 0)
         total = added.sum() or 1.0
         low.append(added[f < 150].sum() / total)
+        mid.append(added[(f >= 150) & (f < 1500)].sum() / total)
         high.append(added[f > 5000].sum() / total)
-    shares = {"low": float(np.median(low)) if low else 0.0, "high": float(np.median(high)) if high else 0.0}
+    shares = {k: float(np.median(v)) if v else 0.0 for k, v in (("low", low), ("mid", mid), ("high", high))}
     if shares["low"] > 0.35:
         role = "kick"
     elif shares["high"] > 0.35:
@@ -146,6 +151,69 @@ def new_energy_role(x: np.ndarray, g: Group, gap_ms: float = 10, span_ms: float 
     else:
         role = "snare"
     return role, {k: round(v, 3) for k, v in shares.items()}
+
+
+def _added(x: np.ndarray, starts, gap_ms: float = 10, span_ms: float = 60) -> tuple[np.ndarray, np.ndarray]:
+    """The energy spectrum each start adds (new_energy_role's span after it
+    minus the span before), one row a start, and its frequencies."""
+    span, gap = samples(span_ms), samples(gap_ms)
+    n = 1 << (span - 1).bit_length()
+    win = np.hanning(span)
+    rows = [np.maximum(np.abs(np.fft.rfft(x[a:a + span] * win, n)) ** 2
+                       - np.abs(np.fft.rfft(x[a - gap - span:a - gap] * win, n)) ** 2, 0)
+            for a in starts if a - gap - span >= 0 and a + span <= len(x)]
+    return np.array(rows).reshape(len(rows), n // 2 + 1), np.fft.rfftfreq(n, 1 / SR)
+
+
+def heard_role(x: np.ndarray, g: Group, hats: list[Group] = ()) -> str:
+    """A template's role as analyze reports it (role_guess; match falls back
+    on it when the library does not name the sound): new_energy_role's, but
+    a "hat" whose hits land on one of `hats` (the other hat candidates: COHIT
+    of its hits within SAME_MS of theirs) is read beyond that hat: the
+    median spectrum its hits add less the median that hat adds where it
+    plays alone. If SNARE_MID or more of that lies from 150 to 1500 Hz,
+    where a hat adds nothing, it is a snare; else it stays a hat. A "hat"
+    on no hat keeps the energy's role.
+
+    İÇERİYE's backbeat snare (74 hits, every one on a hat) added 0.66 above
+    5 kHz, so the energy called it a hat, the library named nothing (perc,
+    NCC 0.72) and `plan --own-sounds` put it on a perc pad; beyond its hat
+    0.25 of it lies from 150 to 1500 Hz (its low-band views 0.30 and 0.40).
+    On Trap Kit one-shots layered on beats 2 and 4 over a closed hat on
+    8ths (X at gains 0.3 / 0.6 / 1.2 under the hat's 0.9), the role agreed
+    with the one-shot's own (its energy role with no hat at all) for 7 / 7 /
+    11 of 30 snares by energy, 9 / 11 / 23 by the rule before (SNARE_MID
+    of what the hits add, hat or not) and 24 / 24 / 25 now; claps 2 / 10 /
+    22 -> 25 / 27 / 27 of 30, percs 18 / 20 / 31 -> 36 / 37 / 37 of 40,
+    crashes 21-23 -> 23-24 of 25, closed hats 40 and open hats 27-29 of 30
+    unchanged. The same one-shots off the hat (hats on the other 8ths) keep
+    the energy's role: 20 of 30 snares agree, against 25 by the rule
+    before. It undoes the hat's masking; it does not tell a snare from a perc,
+    which the energy cannot either. discover() keeps the energy guess for
+    where a sound starts and for which candidates are one sound (explains,
+    unlocked); only the reported role changes."""
+    role = new_energy_role(x, g)[0]
+    if role != "hat":
+        return role
+    mine = np.array(sorted(s - lag for s, lag, *_ in g.members))
+    best = None
+    for h in hats:
+        theirs = np.array(sorted(s - lag for s, lag, *_ in h.members))
+        i, j = pairs(mine / SR, theirs / SR)
+        alone = np.delete(theirs, j)
+        if len(alone) < 3:
+            continue  # a layer on every one of its hits has nothing of its own to read against
+        if len(i) >= COHIT * len(mine) and (best is None or len(i) > best[0]):
+            best = (len(i), alone)
+    if best is None:
+        return role
+    a, f = _added(x, mine)
+    h, _ = _added(x, best[1])
+    if not len(a) or not len(h):
+        return role
+    r = np.maximum(np.median(a, axis=0) - np.median(h, axis=0), 0)
+    total = r.sum()
+    return "snare" if total > 0 and r[(f >= 150) & (f < 1500)].sum() / total >= SNARE_MID else role
 
 
 def min_hits_for(n_samples: int, grid: Grid, bars_per_hit: float = 4) -> int:
@@ -528,9 +596,10 @@ def discover(drums: np.ndarray, grid: Grid, bands=("snare", "hat", "low"), min_h
     the onsets none of them explains are grouped wherever they sit
     (residual_candidates: min_residual hits, by default 3 or one per 16
     bars) and go through the same tests. Each template's role is guessed
-    from the energy its hits add (new_energy_role); its audio is the hits'
-    mean (the median in the hat band), the sound's start in its role's band
-    PRE into it (attack_s), or earlier where most of its hits start
+    from the energy its hits add (new_energy_role; reported as heard_role,
+    which hears a snare on a hat); its audio is the hits' mean (the median
+    in the hat band), the sound's start in its energy role's band PRE into
+    it (attack_s), or earlier where most of its hits start
     (starts_before).
 
     Against the code before (16th slots +-12 ms, 8 hits a slot, a cross-band
@@ -561,7 +630,10 @@ def discover(drums: np.ndarray, grid: Grid, bands=("snare", "hat", "low"), min_h
         audio, used, at = aligned_template(drums, c.group, MAX_MS, LOOK_BACK_MS[main.role], bands=RISE[main.role],
                                            median=c.band == "hat")
         slot_counts = Counter(grid.step_in_bar(np.array(c.group.starts()) / SR).tolist())
-        out.append(Template(names[id(c)], main.role, c.band, audio, used, dict(sorted(slot_counts.items())), c.group,
+        # the energy guess (main.role) above, the reported role here: beyond a hat its hits land on
+        hats = [o.group for o in kept if o.role == "hat" and (o.view_of or o) is not main]
+        role = heard_role(drums, main.group, hats)
+        out.append(Template(names[id(c)], role, c.band, audio, used, dict(sorted(slot_counts.items())), c.group,
                             round(at / SR + c.lead, 5), names[id(main)] if c.view_of else None, c.found))
     return out
 

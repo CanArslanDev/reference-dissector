@@ -18,11 +18,13 @@ Live must be running with the AbletonMCP Remote Script selected as a control sur
 | other / piano / guitar / vocals (notes) | a MIDI track per tonal stem with `melodic`'s notes, Drift as a placeholder instrument, muted |
 | REF drums / bass / other / piano / vocals | the stems as Arrangement audio clips from beat 0 (from the plan's move with `plan --align-bar1`, [01](01-pipeline.md#bar-1-on-request)), warping off; drums, bass and vocals muted |
 
+**Track names.** English by default, as above. `plan --lang tr` keeps `"lang": "tr"` in `plan.json` (an English plan has no `lang`, and is what it was), and `blueprint` and `live-build` then name the tracks and their clips in Turkish: 808, Davul, Diğer / Piyano / Gitar / Vokal (nota), Referans Davul / Bas / Diğer / Piyano / Vokal (`live.TRACK_NAMES`). `blueprint --lang` and `live-build --lang` override the plan's; `suite run --lang` hands it to plan (no score reads a name). Only the names change: the build finds the 808's track among `live.NAMES_808`, and reads a sampler `build_from_blueprint` reports as `<track> pad <note>` by its note.
+
 Glide is on only for an 808 line with three legato notes or more, and the 808 reader writes legato notes only with `--slides` ([01](01-pipeline.md#808-notes-bass808transcribe)): by default no plan of the suite or of PIRAMIT turns Glide on. With `--slides`, glides-1's and glides-2's plans do (162.5 and 82.5 ms, htdemucs), and so does htdemucs_ft's swing66-2 (110 ms), from 3 false legato notes on a beat without a slide; PIRAMIT's still has no legato note.
 
 Also set:
 - the song tempo, to the fitted grid (136.999 for PIRAMIT; 137.002 before replica mode), and the time signature, to the plan's meter (3/4 for meter34), before any locator;
-- locators at section starts, rounded to whole beats; one that Live puts elsewhere is deleted and reported;
+- locators at section starts, on the last eighth of a beat at or before each section's first bar line (never after it: [below](#a-blueprint-for-build_from_blueprint)); one that Live puts elsewhere is deleted and reported;
 - the view, to the Arrangement with the playhead at 0;
 - levels: each pad at a Volume of its own, read where the stems hold its sound (a kick on drums + bass less the plan's 808), the loudest pad at 0 dB; the drum track at the drum stem's RMS, the 808 where the bass stem holds each note's attack, the drum fader stopping where the loudest pad plays as loud as the stem holds its sound; everything 4 dB down for headroom ([01](01-pipeline.md#plan)). Live held a pad's Volume sent as text a display step under it and played what it held within 0.003 dB (below); the build now sends a number and reads it back: in Live 12.4.16 every pad's held (2026-11-14, [below](#verified-in-live)).
 
@@ -46,7 +48,7 @@ After `build_tracks` the build reads back the file each Simpler holds and compar
    - sets the 808's voices, places the locators and deletes a cue Live moved;
    - reads back the time signature, every Simpler's file (by SHA-1), each pad's Volume (sent again as text where the number did not hold), each pad's choke group (set again where it differs) and the voices;
    - puts the playhead at 0 and shows the Arrangement.
-3. Then the Arrangement's loop off (`set_song_properties`) and the 808's track selected (`select_in_live`).
+3. Then the Arrangement's loop off (`set_song_properties`), every track the build made that Live left armed disarmed (`run_batch`; the report's `disarmed`, [below](#live-12416-four-more-plans-and-a-stopped-build-2026-11-18)), and the 808's track selected (`select_in_live`).
 
 The report is one JSON line in the keys the build before `build_from_blueprint` reported (`blueprint.as_live_build`), with each difference logged:
 
@@ -77,8 +79,8 @@ The exit code is 0 once the set is built, also where a read-back differs (it is 
 | the selected track | the 808's | none | filled |
 | where the copies go | the User Library `--user-library` named | the User Library ableton-live-mcp finds (where its Remote Script is installed) | not filled; a copy loads by its path wherever it is |
 | plans the blueprint cannot hold (a choke group past 16, voices outside 1–32) | built | refused | none in the suite's or PIRAMIT's plans |
-| a locator that rounds to the plan's end or past it | sent; Live refuses a playhead past the song's end | left out and logged, so a job's `blueprint` step does not fail | none in the suite's or PIRAMIT's plans |
-| two locators that round to one beat | both sent; Live keeps one | the first kept, the other logged (Live keeps one cue per beat, and 2.4.0's validator refuses two) | the same locators in Live |
+| a locator that comes to the plan's end or past it | sent; Live refuses a playhead past the song's end | left out and logged, so a job's `blueprint` step does not fail | none in the suite's or PIRAMIT's plans |
+| two locators that come to one place | both sent; Live keeps one | the first kept, the other logged (Live keeps one cue in one place, and 2.4.0's validator refuses two) | the same locators in Live |
 | a plan without pads | an empty Drums track | no Drums track (an empty `drum_rack` is not a rack to `build_tracks`, and the schema refuses one) | – |
 | a Volume that holds only as text | not held | held within 0.06 dB, listed as `held_by_text` | reported, as before |
 | a copy of the same name with other content | kept for a scaled pad | replaced, and reported (`files.replaced`) | better |
@@ -92,7 +94,7 @@ With `--bars`:
 | a track with no note in those bars | no clip | an empty clip | not filled: it plays nothing |
 | the stems | cut under their own names into `excerpt-A-B/` beside the plan, or `--stems-out` | cut at the same instants into `excerpt-A-B/` beside the blueprint (beside the plan), or `--stems-out`, each named by its content (`drums 1a2b3c4d.wav`), so the clips carry that name | the same samples |
 | a stem that ends before bar A | an empty clip | left out | – |
-| locators | moved by bar A's start, then rounded to whole beats | rounded, then moved | the same where bar A starts on a whole beat (every meter in quarters, 6/8); in 7/8 one can fall off a whole beat, which Live refuses (`locators_moved`), and one within half a beat of bar A's start or bar B's end can go in or out |
+| locators | moved by bar A's start, then rounded to whole beats | lowered to the eighth of a beat, then moved | the same where bar A starts on an eighth of a beat (every meter in quarters or eighths); one within an eighth of a beat of bar B's end can go in or out |
 
 **Checked without Live** (`tests/test_live_build_blueprint.py`, with the [live] extra; skipped without it): a synthetic plan with a choke group, a pad scaled to full scale and Glide is built into an empty set of ableton-live-mcp's simulator (its Remote Script over its fake Live), whole, as an excerpt (`--bars 2-3`) and in 3/4, and the set is read back. Its tracks, devices, parameters, notes, Simpler files, Volumes, choke groups, voices, faders, mutes, audio clips (by content), tempo, signature, locators, loop and selected track are what `--direct` built of the same plan in the same simulator: until 2026-11-16 the test built the plan by both paths into two sets and compared them. What it left out of the comparison is what the table says differs: names, the pads' `F On` (the fake starts every Simpler with it on, and the browser's One-Shot pads had it off in Live) and `Fade In` (0 by the blueprint, Live's own on `--direct`'s pads), and, with `--bars`, the empty clip and the stems' file names. The same comparison on a suite plan's m5 plan with `--bars 1-8` and on PIRAMIT's whole plan found the two sets equal (2026-11-14, logged).
 
@@ -195,7 +197,7 @@ Other ableton-live-mcp tools that fit this work:
 - **Fix.** Set the clip's `loop_start` to 0, which carries `start_marker` with it. The build does this and reports each stem's `start_marker` (0) and length.
 - **Check.** Unwarped at 137 BPM, PIRAMIT's 126.17 s stems are then 288.09 beats long. Before the fix, `other` was 279.86 beats long.
 
-**Locators:** `place_locators` at fractional beats (0.0685) failed with "Live did not create it"; at whole beats (0, 96, …) it worked. The plan's locators are rounded to whole beats. A whole beat off the Arrangement's grid moves too (2026-10-29, below).
+**Locators:** `place_locators` at fractional beats (0.0685) failed with "Live did not create it"; at whole beats (0, 96, …) it worked. The plan's locators were rounded to whole beats from then on. A whole beat off the Arrangement's grid moves too (2026-10-29, below); zoomed in, an eighth of a beat lands (2026-11-16, below), and since 2026-11-29 the blueprint puts each locator on the eighth at or before its bar line.
 
 **Speed:** 8 tracks, 565 notes, 5 stems and 5 locators in 4.6 s. The Remote Script answers in about 10 ms per command, and notes go in batches of 200.
 
@@ -368,7 +370,7 @@ Live 12.4.16 Trial, an empty, unsaved scratch set. Plans of the suite (calibrati
 - **A build that stops half way.** A test blueprint had, on its 4th track, an instrument Live does not have. `build_from_blueprint` stopped with "build_tracks stopped: Could not insert 'NoSuchSynth': Device NoSuchSynth not found.. It left '808 (synth)' (…), 'Drums (library)' (Drum Rack), 'other (notes)' (Drift), '8-MIDI' (no device) in the set: delete them, or open a new set, before building again". The set held exactly those 4 tracks, with the plan's tempo already set and no locator.
   - A set that still held a build's locators was refused before anything was built: "The set is not empty (locator 'A (1)' at beat 0, …): open a new Live set first".
   - `refdissect live-build` printed both as a traceback; since 2026-11-18 it prints the message alone on stderr and exits 1.
-- **The muted "vocals (notes)" track was armed.** After every build that track, the last MIDI track the build makes, was armed. The recordings were made after disarming it. Not investigated.
+- **The muted "vocals (notes)" track was armed.** After every build that track, the last MIDI track the build makes, was armed. The recordings were made after disarming it. Found on 2026-11-29 (İÇERİYE's build, the same): Live 12.4.16 arms a MIDI track that a device lands on while it has none, and takes the arm from every other track (exclusive arm), so the last MIDI track `build_tracks` fills keeps it. ableton-live-mcp 2.5.0 puts the arms back itself (`put_back_arms`); the 2.4.2 the [live] extra pins does not. `live-build` now reads every track's arm after `build_from_blueprint` and disarms the tracks this build made (the last ones of the set, one per row of `build_from_blueprint`'s report, by index) that Live left armed; the report's `disarmed` lists those Live disarmed. An armed empty track of the user's is left as it was, also one named as a track of the blueprint, and the 808's track selected is the build's (checked in the simulator, with Live's arming done by hand; not yet in Live).
 
 ### What the build does with it
 
@@ -398,13 +400,15 @@ It is what `live-build` writes and builds ([above](#how-live-build-builds)): the
 | `made_by` | `"refdissect <version> <commit>"`, `+` after the commit when the package's files differ from it |
 | `tempo`, `length_beats` | the plan's |
 | `time_signature` | the plan's meter (`live.meter_of`) |
-| `locators` | `{"name", "beat"}` at whole beats, as the build places them |
+| `locators` | `{"name", "beat"}`: each section's first bar line (the plan's beat, on the notes' time base: the song's seconds) lowered to the eighth of a beat at or before it, a beat within 0.001 under an eighth on it (`blueprint.locator_beat`) |
 | `files["808"]` | the one-shot (source, the name `live.sample_808` gave it, the first 8 hex digits of its SHA-1), when the plan has one |
 | `files["pad-<note>"]` | each pad's file, under the name `live.pad_sample` gives it, with `gain_db` (the pad's `file_db`) only where that is under 0, and its SHA-1's start |
 | `tracks` | `live.build_spec(plan)`, with each sampler naming its file by its key in `files` (`"file": "808"`, `"file": "pad-38"`) in place of `"sample"`, and its `playback_mode` (`render.pad_settings`' for a pad, `one_shot`; `render.settings_808`'s for the 808, `classic`); `"F On": "Off"` and `"Fade In": 0` in each pad's settings (`blueprint.PAD_OFF`; a Simpler made by path starts with a 0.1 ms Fade In, the browser's with none); the 808's `voices` only where the plan has them; stems' paths absolute, their clips' `start` the plan's move (`render.moved_beats`: 0 unless the plan was made with `--align-bar1`) |
 | `meta` | the plan file's name and the first 12 hex digits of its SHA-1 (the build ignores `meta`) |
 
 There is no `checks` field: every read-back is on by default. The command keeps `live-build`'s checks that need no Live: an 808 one-shot whose content is not the one the plan named, and a pad whose file cannot be read, stop it. It also refuses what the format cannot hold: a choke group past 16 and a voices count outside 1–32. A locator at or past the plan's end, which `--direct` sent and the blueprint's validator refuses, is left out and logged. No plan of the suite or PIRAMIT's has one.
+
+**Locators, and why they are not at the notes' exact beat.** The plan's locators and notes share one time base: beats from the song's 0 s, so a section's locator sits on its first bar line (İÇERİYE's at 0.453, 16.453, … beats: the first bar line lies 0.2719 s in, at 100 BPM). Live cannot place a cue there: `set_or_delete_cue` puts a new cue on the nearest line of the Arrangement's grid, and nothing in the LOM sets a cue's time. At the default zoom beat 0.0685 was refused and a 3/4 beat 9 went to 12; zoomed in as `build_from_blueprint` does (30 steps), an eighth of a beat landed exactly (90.125, Live 12.4.16, 2026-11-16), the finest grid measured. So the blueprint lowers each locator to the eighth of a beat at or before it (`blueprint.locator_beat`): never after its bar line, at most an eighth of a beat before it, a short pre-roll (İÇERİYE's 0.375, 16.375, …: 46.8 ms early). Raised to the eighth above (0.5, 16.5: 28 ms late), playback started from a locator would miss the section's downbeat notes. The plan keeps 3 decimals, so a beat within 0.001 under an eighth counts as on it (3.9995 is 4.0), and one just over it stays there (4.001 is 4.0, not 4.0 less 75 ms or 4.125). Until 2026-11-29 the blueprint rounded to the nearest whole beat, which could put a locator up to half a beat early: İÇERİYE's sat at 0, 16, …, 272 ms before every section's first notes. A plan made with `--align-bar1` has its bar lines on Live's, whole beats, which stay where they are. Not yet built in Live at an eighth that is not a whole beat other than the probe's 90.125: a cue Live moves is still deleted and reported (`locators_moved`).
 
 Checked on PIRAMIT's plan and on three m5 plans of the suite (v1orig-3, producer-1, glides-1), plus v1orig-3's fs-3 plan, whose kick and snare files peak over full scale (2026-11-14):
 - ableton-live-mcp's validator (`python -m MCP_Server.blueprint`, at 0dcca86 of `feat/reference-jobs`) found no problem in any of the five, files on disk included.

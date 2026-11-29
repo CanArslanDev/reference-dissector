@@ -232,7 +232,7 @@ def test_a_choke_group_in_three_four(tmp_path):
     plan["tracks"]["drums"]["pads"]["38"]["choke_group"] = 0  # none: left out
     bp = make_blueprint(plan, "Song", made="refdissect test")
     assert_valid(bp)
-    assert bp["time_signature"] == "3/4" and bp["locators"][1]["beat"] == 6.0
+    assert bp["time_signature"] == "3/4" and bp["locators"][1]["beat"] == 6.0  # its bar line, 6.053, lowered
     rack = bp["tracks"][1]["instrument"]["drum_rack"]
     assert rack["42"]["choke_group"] == 1 and "choke_group" not in rack["38"]
     _same_as_live_build(plan, bp)
@@ -285,17 +285,19 @@ def test_what_a_blueprint_cannot_hold(tmp_path):
 
 
 def test_a_locator_at_the_end_is_left_out(tmp_path):
-    """A section that starts in the plan's last half beat rounds to the end
-    (16.0 here), where a blueprint holds no locator: it is left out and
-    logged, and the blueprint is made (a job's last step does not fail)."""
+    """A locator at the plan's end (16.0 here; 15.9995 is on it) or past
+    it, where a blueprint holds none: it is left out and logged, and the
+    blueprint is made (a job's last step does not fail). One at 15.9 is
+    kept, at 15.875."""
     plan = plan_for(tmp_path)
-    plan["locators"] += [["C (5)", 15.7], ["D (6)", 19.0]]
+    plan["locators"] += [["C (5)", 15.9], ["C2 (5)", 15.9995], ["D (6)", 19.0]]
     logged = []
     bp = make_blueprint(plan, "Song", made="refdissect test", log=logged.append)
     assert_valid(bp)
-    assert [loc["name"] for loc in bp["locators"]] == ["A (1)", "B (3)"]
+    assert [(loc["name"], loc["beat"]) for loc in bp["locators"]] == [
+        ("A (1)", 0.0), ("B (3)", 8.0), ("C (5)", 15.875)]
     assert len(logged) == 2 and all("at or past the plan's end (16)" in line for line in logged)
-    assert "'C (5)' (beat 15.7)" in logged[0] and "'D (6)' (beat 19)" in logged[1]
+    assert "'C2 (5)' (beat 15.9995)" in logged[0] and "'D (6)' (beat 19)" in logged[1]
 
 
 def test_a_plan_without_pads_has_no_drums_track(tmp_path):
@@ -310,19 +312,40 @@ def test_a_plan_without_pads_has_no_drums_track(tmp_path):
     assert not any(k.startswith("pad-") for k in bp["files"])
 
 
-def test_two_locators_on_one_beat_keep_the_first(tmp_path):
-    """Live keeps one cue per beat (ableton-live-mcp 2.4.0 refuses two):
-    after rounding to whole beats the first stays, the other is logged."""
+def test_two_locators_in_one_place_keep_the_first(tmp_path):
+    """Live keeps one cue in one place (ableton-live-mcp 2.4.0 refuses
+    two): after raising to the eighth of a beat the first stays, the other
+    is logged."""
     plan = plan_for(tmp_path)
-    beat = float(round(plan["locators"][1][1]))
-    plan["locators"].insert(2, ["B2 (3)", beat + 0.3])
+    plan["locators"].insert(2, ["B2 (3)", plan["locators"][1][1] + 0.05])  # 8.103: 8.0 too
     logged = []
     bp = make_blueprint(plan, "Song", made="refdissect test", log=logged.append)
     assert_valid(bp)
     beats = [loc["beat"] for loc in bp["locators"]]
     assert len(beats) == len(set(beats)) == len(plan["locators"]) - 1
     assert "B2 (3)" not in [loc["name"] for loc in bp["locators"]]
-    assert len(logged) == 1 and "'B2 (3)'" in logged[0] and "one cue per beat" in logged[0]
+    assert len(logged) == 1 and "'B2 (3)'" in logged[0] and "one cue in one place" in logged[0]
+
+
+def test_a_locator_is_never_after_its_bar_line(tmp_path):
+    """İÇERİYE (100 BPM, first bar line 0.2719 s): the plan's locators at
+    0.453, 16.453, ... beats, where the notes are. Rounded to whole beats
+    they sat at 0, 16, ...: 272 ms before every section's first bar line.
+    Raised to the eighth above (0.5, 16.5) they sat 28 ms after the
+    downbeat's notes, and playback from one missed them. Each goes on the
+    last eighth of a beat at or before it (0.375, 16.375: 47 ms before, a
+    short pre-roll); one on an eighth stays there, and so does one up to
+    1e-3 beats under it (the plan keeps 3 decimals: 3.9995 is 4.0) or over
+    it (4.001 is 4.0, not 4.125)."""
+    plan = plan_for(tmp_path)
+    plan["locators"] = [["A (1)", 0.453], ["B (5)", 16.453], ["A (13)", 48.453], ["C (17)", 64.0],
+                        ["D (19)", 72.25], ["E (25)", 96.5 - 1e-9], ["F (27)", 103.9995], ["G (29)", 112.001]]
+    plan["length_beats"] = 244.0
+    bp = make_blueprint(plan, "Song", made="refdissect test")
+    assert_valid(bp)
+    assert [loc["beat"] for loc in bp["locators"]] == [0.375, 16.375, 48.375, 64.0, 72.25, 96.5, 104.0, 112.0]
+    for (_, asked), loc in zip(plan["locators"], bp["locators"]):
+        assert asked - 0.125 < loc["beat"] <= asked + 1e-3
 
 
 def test_made_by_outside_a_checkout(monkeypatch):
@@ -447,6 +470,81 @@ def test_live_build_says_why_live_did_not_build(tmp_path, monkeypatch, capsys):
         main(["live-build", str(work)])
     assert "33 voices" in capsys.readouterr().err and said == ["not called"]
 
+
+
+def test_tracks_named_in_turkish(tmp_path, monkeypatch):
+    """--lang tr (plan, blueprint, live-build; suite run hands it to plan):
+    the tracks and their clips named in Turkish, everything else as in
+    English; the 808's Simpler (one-shot, voices) still found by its name,
+    and build_from_blueprint's report read in its names ("808", "Davul pad
+    38"). English stays the default: plan.json gets no "lang" without it."""
+    from refdissect import cli, live, pipeline, suite
+
+    assert cli.LANGS == live.LANGS  # the parser's choices, kept without importing live
+    plan = plan_for(tmp_path)
+    plan["tracks"]["808"]["voices"] = 1
+    en, tr = make_blueprint(plan, "Song", made="t"), make_blueprint(plan, "Song", made="t", lang="tr")
+    assert_valid(tr)
+    assert [t["name"] for t in en["tracks"]] == ["808 (synth)", "Drums (library)", "other (notes)", "REF drums",
+                                                 "REF bass", "REF other", "REF vocals"]
+    assert [t["name"] for t in tr["tracks"]] == ["808", "Davul", "Diğer (nota)", "Referans Davul", "Referans Bas",
+                                                 "Referans Diğer", "Referans Vokal"]
+    assert [c["name"] for t in tr["tracks"] for c in t.get("clips", [])] == ["808", "Davul", "Diğer"]
+    assert tr["tracks"][0]["instrument"]["file"] == "808" and tr["tracks"][0]["voices"] == en["tracks"][0]["voices"]
+    for a, b in zip(en["tracks"], tr["tracks"]):
+        assert {k: v for k, v in a.items() if k not in ("name", "clips")} == \
+               {k: v for k, v in b.items() if k not in ("name", "clips")}
+        assert [{**c, "name": ""} for c in a.get("clips", [])] == [{**c, "name": ""} for c in b.get("clips", [])]
+    assert make_blueprint({**plan, "lang": "tr"}, "Song", made="t") == tr  # the plan's own
+    assert make_blueprint({**plan, "lang": "tr"}, "Song", made="t", lang="en") == en  # the option over it
+    with pytest.raises(ValueError, match="No track names in 'de'"):
+        make_blueprint(plan, "Song", made="t", lang="de")
+    found = {"tracks": [], "ok": False, "checks": {
+        "samples": {"checked": 2, "wrong": {"808": {"want": "a", "live": "b", "same": False},
+                                            "Davul pad 38": {"want": "c", "live": "d", "same": False}}},
+        "voices": {"808": {"want": 1, "live": 6, "same": False}}}}
+    report = as_live_build(found, tr, lambda _: None)
+    assert set(report["wrong_samples"]) == {"808", "38"} and report["808_voices"]["live"] == 6
+    # the options: plan keeps it in plan.json (only where it is not English), blueprint and live-build take it
+    passed = []
+    monkeypatch.setattr(pipeline, "plan", lambda work, **k: passed.append(k))
+    main(["plan", str(tmp_path)])
+    main(["plan", str(tmp_path), "--lang", "tr"])
+    assert [k["lang"] for k in passed] == ["en", "tr"]
+    options = []
+    monkeypatch.setattr(suite, "run", lambda *a, **k: options.append(a[8]) or {
+        "beats": 0, "failed": [], "overall": {"analysis": {}, "plan": {}}})
+    base = ["suite", "run", str(tmp_path), "--library", "lib.npz", "--tag", "t"]
+    main(base)
+    main(base + ["--lang", "tr"])
+    assert "plan" not in options[0] and options[1]["plan"] == {"lang": "tr"}
+    work = tmp_path / "Song" / "work"
+    work.mkdir()
+    (work / "plan.json").write_text(json.dumps({**plan, "lang": "tr"}), encoding="utf-8")
+    assert main(["blueprint", str(work)]) == 0
+    assert json.loads((work / "blueprint.json").read_text(encoding="utf-8"))["tracks"][1]["name"] == "Davul"
+    assert main(["blueprint", str(work), "--lang", "en"]) == 0
+    assert json.loads((work / "blueprint.json").read_text(encoding="utf-8"))["tracks"][1]["name"] == "Drums (library)"
+
+
+def test_plan_keeps_its_language_only_where_it_is_not_english(tmp_path):
+    """pipeline.plan(lang="tr") writes "lang": "tr" into plan.json, and
+    nothing where it is English (an English plan is what it was)."""
+    import test_live_plan as L
+
+    from refdissect import pipeline
+
+    args = L._bars(tmp_path, [2.0 * k + 0.5 for k in range(16)], {"found": "grid"},
+                   {"role": "hat", "verdict": "same sample"})
+    work = tmp_path / "work"
+    work.mkdir()
+    for name, obj in (("analysis", args[0]), ("matches", args[1])):
+        (work / f"{name}.json").write_text(json.dumps(obj), encoding="utf-8")
+    english = pipeline.plan(work, stems_dir=tmp_path, log=lambda _: None)
+    assert "lang" not in json.loads((work / "plan.json").read_text(encoding="utf-8"))
+    turkish = pipeline.plan(work, stems_dir=tmp_path, log=lambda _: None, lang="tr")
+    assert json.loads((work / "plan.json").read_text(encoding="utf-8"))["lang"] == "tr"
+    assert {k: v for k, v in turkish.items() if k != "lang"} == english
 
 
 def test_a_report_with_everything_wrong_in_live_builds_keys(tmp_path):

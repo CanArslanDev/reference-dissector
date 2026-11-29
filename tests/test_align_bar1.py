@@ -93,8 +93,10 @@ def _digests(tmp_path: Path, work: Path) -> dict[str, str]:
 
 
 # What the code before the option (ffb045c) wrote for _work(tmp, 0.4): `refdissect plan WORK`, then
-# `refdissect blueprint WORK`, read by _digests
-BEFORE = {"plan.json": "ffddace6989002c1", "blueprint.json": "9bd46482751cec46", "midi/808.mid": "5111faf6fc0a77af",
+# `refdissect blueprint WORK`, read by _digests. The blueprint's since 2026-11-29: its locators on the eighth of a
+# beat at or before their bar lines (blueprint.locator_beat), 0.75 and 4.75 for the plan's 0.8 and 4.8; with them
+# rounded to whole beats again it is ffb045c's (9bd46482751cec46), byte for byte
+BEFORE = {"plan.json": "ffddace6989002c1", "blueprint.json": "e781f4dde54a1fc0", "midi/808.mid": "5111faf6fc0a77af",
           "midi/drums.mid": "7c0baaf0c1d1da49", "midi/other.mid": "ae07b43fff6f182b"}
 
 

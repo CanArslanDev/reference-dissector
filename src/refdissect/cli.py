@@ -175,6 +175,17 @@ def _plan_options(s) -> None:
     s.add_argument("--own-sounds", action="store_true",
                    help="a sound nothing in the library matches closely plays its own template (the median of its "
                         "hits in the drum stem, templates/<name>.wav) instead of being left out (off by default)")
+    _lang_option(s, "the language the plan's tracks are named in when built (en: 808 (synth), Drums (library), "
+                    "REF other, ...; tr: 808, Davul, Referans Diğer, ...); kept in plan.json for blueprint and "
+                    "live-build (default en)")
+
+
+# live.LANGS, without importing live (numpy, soundfile) to make the parser
+LANGS = ("en", "tr")
+
+
+def _lang_option(s, text: str, default: str | None = "en") -> None:
+    s.add_argument("--lang", choices=LANGS, default=default, help=text)
 
 
 def _plan_kwargs(a) -> dict:
@@ -185,13 +196,15 @@ def _plan_kwargs(a) -> dict:
         out["align_bar1"] = True
     if getattr(a, "own_sounds", False):
         out["own_sounds"] = True
+    if getattr(a, "lang", "en") != "en":
+        out["lang"] = a.lang
     return {"plan": out} if out else {}
 
 
 def _plan(a):
     from .pipeline import plan
     plan(a.work, chokes=a.chokes, live_sr=a.live_sr,
-         align_bar1=a.align_bar1, own_sounds=a.own_sounds)
+         align_bar1=a.align_bar1, own_sounds=a.own_sounds, lang=a.lang)
 
 
 def _build(a):
@@ -201,7 +214,8 @@ def _build(a):
     which tracks a stopped build left in the set."""
     from .blueprint import build
     try:
-        asyncio.run(build(Path(a.plan), bars=_bars(a.bars) if a.bars else None, stems_out=a.stems_out))
+        asyncio.run(build(Path(a.plan), bars=_bars(a.bars) if a.bars else None, stems_out=a.stems_out,
+                          lang=a.lang))
     except (OSError, ValueError, RuntimeError) as e:
         print(f"live-build: {e}", file=sys.stderr)
         raise SystemExit(1) from e
@@ -210,7 +224,7 @@ def _build(a):
 def _blueprint(a):
     from .blueprint import write
     try:
-        write(a.work, a.out)
+        write(a.work, a.out, lang=a.lang)
     except (OSError, ValueError, RuntimeError) as e:
         print(f"blueprint: {e}", file=sys.stderr)
         raise SystemExit(1) from e
@@ -378,10 +392,9 @@ def _melody_check(a):
 
 
 def _space(a):
-    import soundfile as sf
-
+    from .audio import native
     from .space import band_correlation, fit_bandpass, median_spectrum_db
-    x, sr = sf.read(a.audio, always_2d=True)
+    x, sr = native(a.audio)  # through ffmpeg for a song as given (.m4a)
     spans = _spans(a.spans) or [(0.0, len(x) / sr)]
     out = {"width": {}}
     for s0, s1 in spans:
@@ -567,10 +580,12 @@ def main(argv: list[str] | None = None) -> int:
                         "to them: a short live check")
     s.add_argument("--stems-out", default=None,
                    help="where the excerpt's stems go (default: excerpt-A-B/ beside the plan)")
+    _lang_option(s, "the language the tracks are named in (default: the plan's, plan --lang, else en)", None)
     s.set_defaults(run=_build)
     s = sub.add_parser("blueprint", help="the plan as a blueprint (v1) for ableton-live-mcp's build_from_blueprint")
     s.add_argument("work", help="the work folder (its plan.json) or a plan.json")
     s.add_argument("--out", default=None, help="where it goes (default: blueprint.json beside the plan)")
+    _lang_option(s, "the language the tracks are named in (default: the plan's, plan --lang, else en)", None)
     s.set_defaults(run=_blueprint)
     s = sub.add_parser("calibrate", help="synthetic beats from known samples, scored")
     s.add_argument("inventory")

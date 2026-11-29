@@ -116,6 +116,34 @@ LIVE_OFF = {"Snap": "Off"}
 # a placeholder for the melodic tracks until a sound is chosen per stem; they
 # are built muted, so the reference stems still play as before
 MELODIC_INSTRUMENT = "Drift"
+# The built tracks' names and their clips', by language (plan/blueprint/live-build --lang; English by default,
+# as every build before 2026-11-29 named them). Only names: the blueprint finds the 808's track by NAMES_808, and
+# a sampler build_from_blueprint reports as "<track> pad <note>" by its last word
+TRACK_NAMES = {
+    "en": {"808": "808 (synth)", "drums": "Drums (library)", "drums_clip": "Drums", "notes": "{stem} (notes)",
+           "ref": "REF {stem}", "stems": {}},
+    "tr": {"808": "808", "drums": "Davul", "drums_clip": "Davul", "notes": "{stem} (nota)", "ref": "Referans {stem}",
+           "stems": {"drums": "Davul", "bass": "Bas", "other": "Diğer", "piano": "Piyano", "guitar": "Gitar",
+                     "vocals": "Vokal"}},
+}
+LANGS = tuple(TRACK_NAMES)
+NAMES_808 = frozenset(n["808"] for n in TRACK_NAMES.values())
+
+
+def plan_lang(plan: dict, lang: str | None = None) -> str:
+    """The language a plan's tracks are named in: lang where given, else
+    the plan's own (plan --lang), else English. ValueError for another."""
+    lang = lang or plan.get("lang") or "en"
+    if lang not in TRACK_NAMES:
+        raise ValueError(f"No track names in {lang!r} (known: {', '.join(LANGS)})")
+    return lang
+
+
+def stem_name(stem: str, lang: str = "en") -> str:
+    """A stem as the tracks of lang name it ("other", "Diğer")."""
+    return TRACK_NAMES[lang]["stems"].get(stem, stem)
+
+
 LEGATO_S = 0.01  # a legato 808 note's predecessor is held this long past its start (overlapping notes glide)
 GLIDE_LEAST = 3  # legato notes a plan needs to put its 808 on one voice with Glide (fewer play as notes of their own)
 # a hit recurs where another hit of its sound sits at its place of the bar, within RECUR_MS, 1 to
@@ -550,14 +578,27 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
     own_sounds (off by default; plan --own-sounds): {template: its own audio
     file}. A sound nothing in the library matches closely is then played
     from its template, the median of its hits in the drum stem, instead of
-    being left out. İÇERİYE: the snare (74 hits on the backbeat, NCC 0.72)
-    and a perc (18 hits, 0.49) had no close match and the plan played the
-    hats alone. A template layers.explain found to be an echo (its matched
-    filter repeats another's) plays nothing of its own: İÇERİYE's low-band
-    echo of the backbeat (NCC 0.22, gains 0.05-0.31) took the loudest pad
-    and played every snare a third time. Telling it by its hits instead
-    (most on moments other pads play) left out the snare too, which co-hits
-    with a hat."""
+    being left out, and a kick or snare of the backbone without a close
+    match plays its template instead of that match. İÇERİYE: the snare (74
+    hits on the backbeat, NCC 0.72) and a perc (18 hits, 0.49) had no close
+    match and the plan played the hats alone.
+
+    A template layers.explain found to be an echo (its matched filter
+    repeats another's) and that the library does not match closely plays
+    nothing, backbone or own sound, and is not listed as left out:
+    İÇERİYE's low-band echo of the backbeat (NCC 0.22, gains 0.05-0.31)
+    took the loudest pad as an own sound and played every snare a third
+    time, and once heard as a snare (detect.heard_role) it was the backbone
+    and took a snare pad with its closest file. One matched closely plays:
+    melodic-1's kick (NCC 0.95) is an echo to layers too. Telling it
+    by its hits instead (most on moments other pads play) left out the
+    snare too, which co-hits with a hat.
+
+    A sound left out is listed under drums.left_out: its template, hits,
+    role, NCC, closest file and why: "no close match" (under min_ncc, not
+    the backbone, no own sound) or "pads full" (its role's pads all taken).
+    İÇERİYE's default plan played its 262 hats alone and said nothing of
+    the snare (74 hits, NCC 0.72) and the perc (18, 0.49) it left out."""
     bpm = analysis["grid"]["bpm"]
     beats_per_second = bpm / 60
     duration = analysis["source"]["duration_s"]
@@ -582,12 +623,24 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
         -analysis["templates"][k]["detected_hits"] if spine[k]
         else -(matches.get(k, {}).get("top") or [{"ncc": 0}])[0]["ncc"]))
     struck: dict[str, list[float]] = {}  # where the backbone's kicks and snares attack (s)
+    left_out: list[dict] = []  # sounds kept out: no close match, or their role's pads full (drums.left_out)
+    echoes = (analysis.get("layers") or {}).get("echo", {})
+
+    def leave_out(name, info, m, reason):
+        best = m["top"][0]
+        left_out.append({"template": name, "hits": int(info["detected_hits"]), "role": m["role"],
+                         "ncc": round(float(best["ncc"]), 3), "closest": Path(best["path"]).name, "reason": reason})
     for name in order:
         info, m = analysis["templates"][name], matches.get(name)
         hits = analysis["events"][name]
         if (not m or info["detected_hits"] < least or clean[name] < min_clean
                 or (info.get("found", "grid") != "grid"
                     and recurring([e.get("t_attack", e["t"]) for e in hits], clock) < min_recur)):
+            continue
+        if name in echoes and m["top"][0]["ncc"] < min_ncc:
+            # layers found its filter repeats another template's, and the library hears no sound of its own in
+            # it. A close match keeps it: melodic-1's kick (NCC 0.95) is an echo to layers (0.525), and left
+            # out in every branch the dev suite's melodic plan lost all its kicks (F1@20 1.0 -> 0)
             continue
         role = m["role"] if m["role"] in PADS else "perc"
         seen = np.array(struck.get(role, []))
@@ -598,8 +651,11 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
             note = pad_of[m["same_as"]]
             if m["top"][0]["path"] == pads[str(note)]["path"]:
                 shift = pad_pitch(m["top"][0])["transpose"] - pads[str(note)]["transpose"]
-        elif m["top"][0]["ncc"] >= min_ncc or spine[name]:
+        elif m["top"][0]["ncc"] >= min_ncc or (spine[name] and not (own_sounds and own_sounds.get(name))):
+            # the backbone plays its closest sound even if far, unless it has its own: İÇERİYE's snare,
+            # called a snare once heard_role heard it on its hats, would play a perc file at NCC 0.72
             if used[role] >= len(PADS[role]):
+                leave_out(name, info, m, "pads full")
                 continue
             note = PADS[role][used[role]]
             used[role] += 1
@@ -610,16 +666,16 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
             # its role is a guess the library did not confirm: no hat pad, which a choke group could cut
             role = m["role"] if m["role"] in ("kick", "snare") else "perc"
             if used[role] >= len(PADS[role]):
+                leave_out(name, info, m, "pads full")
                 continue
-            if name in (analysis.get("layers") or {}).get("echo", {}):
-                continue  # layers found its filter repeats another template's: no sound to play on its own
             note = PADS[role][used[role]]
             used[role] += 1
             pads[str(note)] = {"template": name, "path": str(own_sounds[name]), "transpose": 0, "detune_cents": 0,
                                "vol_vel": VOL_VEL, "ncc": None, "verdict": "own sound (its template in the stem)",
                                "role": role}
-        else:
-            continue  # nothing in the library is close: left out rather than played wrong
+        else:  # nothing in the library is close: left out rather than played wrong, and said so
+            leave_out(name, info, m, "no close match")
+            continue
         pad_of[name] = note
         notes = {0: note, **_pitched_pads(pads, note, {h.get("semitones", 0) + shift for h in hits} - {0})}
         before = {k: np.array(v) for k, v in played.items()}  # the other templates' hits on each pad
@@ -652,7 +708,8 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
     on_time(drum_notes, pads, beats_per_second, {})
     plan = {"tempo": bpm, **meter, "length_beats": float(length_beats),
             "tracks": {"drums": {"pads": pads, "notes": no_overlaps(drum_notes, 1.0),
-                                 **({"chokes": choke} if choke else {})},
+                                 **({"chokes": choke} if choke else {}),
+                                 **({"left_out": left_out} if left_out else {})},
                        "808": plan_808(analysis, synth, stems_dir, beats_per_second)},
             "stems": {}, "locators": [], "levels": {}, **({"live_sr": int(live_sr)} if live_sr else {})}
     stems_dir = Path(stems_dir)
@@ -1494,7 +1551,8 @@ def choke_of(pad: dict) -> int:
     return grouped({"pad": pad.get("choke_group")}).get("pad", 0)
 
 
-def build_spec(plan: dict, bars: tuple[int, int] | None = None, stems_out: str | Path | None = None) -> list[dict]:
+def build_spec(plan: dict, bars: tuple[int, int] | None = None, stems_out: str | Path | None = None,
+               lang: str | None = None) -> list[dict]:
     """The plan as ableton-live-mcp's build_tracks spec: the 808 on a Simpler
     (simpler_808; "voices", which build_tracks does not read and the
     blueprint carries for build_from_blueprint), the drums on a Drum Rack
@@ -1511,21 +1569,24 @@ def build_spec(plan: dict, bars: tuple[int, int] | None = None, stems_out: str |
     as a number (pad_volume), and a pad of a choke group carries its group
     (choke_group: ableton-live-mcp's build_tracks reads it from 2.3.0).
     With bars (a, b), the spec of excerpt(plan, bars, stems_out): bars a to
-    b, from 0."""
+    b, from 0. The tracks and their clips are named in lang (TRACK_NAMES;
+    plan_lang: the plan's own, else English)."""
+    lang = plan_lang(plan, lang)
+    names = TRACK_NAMES[lang]
     if bars:
         plan = excerpt(plan, bars, stems_out)
     levels = plan["levels"]
     t808 = plan["tracks"]["808"]
     spec = []
     if "sample" in t808:
-        spec.append({"name": "808 (synth)",
+        spec.append({"name": names["808"],
                      "instrument": {"sample": t808["sample"], "warping": False},
                      "settings": simpler_808(t808), "voices": t808.get("voices"),
                      "volume_db": round(min(6.0, levels.get("808_track_db", -levels["headroom_db"])), 1),
                      "clips": [{"start": 0.0, "length": float(plan["length_beats"]), "name": "808",
                                 "notes": t808["notes"]}] if t808["notes"] else []})
     drums = plan["tracks"]["drums"]
-    spec.append({"name": "Drums (library)",
+    spec.append({"name": names["drums"],
                  "instrument": {"drum_rack": {
                      str(note): {"sample": pad_sample(pad["path"], pad_settings(pad)["file_db"]), "warping": False,
                                  "settings": {"Volume": pad_volume(pad),
@@ -1535,15 +1596,17 @@ def build_spec(plan: dict, bars: tuple[int, int] | None = None, stems_out: str |
                                  **({"choke_group": choke_of(pad)} if choke_of(pad) else {})}
                      for note, pad in drums["pads"].items()}},
                  "volume_db": round(min(6.0, levels.get("drums_track_db", -levels["headroom_db"])), 1),
-                 "clips": [{"start": 0.0, "length": float(plan["length_beats"]), "name": "Drums",
+                 "clips": [{"start": 0.0, "length": float(plan["length_beats"]), "name": names["drums_clip"],
                             "notes": drums["notes"]}] if drums["notes"] else []})
     for stem, t in plan["tracks"].get("melodic", {}).items():
-        spec.append({"name": f"{stem} (notes)", "instrument": t["instrument"], "mute": True,
+        local = stem_name(stem, lang)
+        spec.append({"name": names["notes"].format(stem=local), "instrument": t["instrument"], "mute": True,
                      "volume_db": round(min(6.0, levels["stems_track_db"]), 1),
-                     "clips": [{"start": 0.0, "length": float(plan["length_beats"]), "name": stem,
+                     "clips": [{"start": 0.0, "length": float(plan["length_beats"]), "name": local,
                                 "notes": t["notes"]}] if t["notes"] else []})
     for stem, info in plan["stems"].items():
-        spec.append({"name": f"REF {stem}", "kind": "audio", "mute": bool(info["mute"]),
+        spec.append({"name": names["ref"].format(stem=stem_name(stem, lang)), "kind": "audio",
+                     "mute": bool(info["mute"]),
                      "volume_db": round(min(6.0, levels["stems_track_db"]), 1),
                      "audio_clips": [{"file": info["path"], "start": moved_beats(plan), "warping": False}]})
     return spec

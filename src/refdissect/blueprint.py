@@ -21,12 +21,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import subprocess
 from pathlib import Path
 
 from . import __version__
-from .live import build_spec, meter_of, one_shot_digest, refused
+from .live import NAMES_808, build_spec, meter_of, one_shot_digest, refused
 from .render import pad_settings, settings_808
 
 FORMAT = "ableton-mcp-blueprint"
@@ -44,6 +45,27 @@ VOICES = range(1, 33)  # a Simpler's voices
 # track's residual -68.4 dB; the 808's and the stems' recordings were equal sample for sample). render.py plays
 # no fade in, so PAD_OFF sets it to 0
 PAD_OFF = {"F On": "Off", "Fade In": 0.0}
+# A locator goes on the last eighth of a beat at or before its section's first bar line, where the notes are (the
+# plan's beats, the song's seconds). Live puts a new cue on the nearest line of the Arrangement's grid, and a cue's
+# time cannot be set through the LOM: at the default zoom beat 0.0685 was refused (2026-10-11) and a 3/4 song's
+# beat 9 went to 12 (2026-10-29); zoomed in, as build_from_blueprint does (30 zoom_view steps since
+# ableton-live-mcp v2.4.1), beat 90.125 landed exactly (Live 12.4.16, 2026-11-16): an eighth of a beat is the
+# finest grid measured. Rounded to the nearest whole beat, as the blueprint did until 2026-11-29, a locator came up
+# to half a beat before its bar line: İÇERİYE's first bar line lies 0.2719 s in (0.453 beats at 100 BPM), and every
+# locator sat 272 ms before its section's first notes. On the eighth below it sits 0.078 beats (47 ms) before
+# them: a short pre-roll, at most an eighth of a beat, and never after the downbeat's notes (raised to the eighth
+# above, 28 ms after them, playback from it would start past them). The plan keeps 3 decimals, so a beat within
+# LOCATOR_SLACK under an eighth is on it: 3.9995 is 4.0, not 4.0 less 75 ms
+LOCATOR_STEP = 0.125
+LOCATOR_SLACK = 1e-3
+
+
+def locator_beat(beat: float, step: float = LOCATOR_STEP, slack: float = LOCATOR_SLACK) -> float:
+    """Where a section's locator goes: its first bar line (beat) lowered to
+    the multiple of step (LOCATOR_STEP) at or before it, never raised by
+    more than slack (a beat within slack beats under a multiple is on
+    it)."""
+    return float(math.floor((float(beat) + slack) / step) * step) + 0.0
 
 
 def _installed_commit() -> str | None:
@@ -111,23 +133,26 @@ def _absolute(path: str | Path) -> str:
     return str(Path(path).expanduser().absolute())
 
 
-def make_blueprint(plan: dict, name: str, made: str | None = None, log=print) -> dict:
+def make_blueprint(plan: dict, name: str, made: str | None = None, log=print, lang: str | None = None) -> dict:
     """The plan as a blueprint: build_spec's tracks with each sampler's
     sample named by a key of files ("808", "pad-<note>"), whose entries copy
     the files under names of their content (sample_808, pad_sample; gain_db:
     a pad's file_db, where it is under 0), and each such sampler's
     playback_mode, with "F On" off and "Fade In" 0 on every pad (PAD_OFF). Every file gets
     its SHA-1's start, so the build refuses a file that changed after this.
-    Locators at whole beats (Live refused fractional ones), the first
-    of two on one beat kept (Live keeps one cue per beat; the other logged),
-    and one that rounds to the end or past it left out and logged (a
-    blueprint's locators fall before its end; a section that starts in the
-    plan's last half beat has nothing to mark). A plan without pads has no
+    Locators on the last eighth of a beat at or before their section's
+    first bar line (locator_beat: Live puts a cue on its Arrangement's
+    grid, an eighth of a beat at the finest measured), the first of two in
+    one place kept (Live keeps one cue there; the other logged), and one
+    at the end or past it left out and logged (a blueprint's locators fall
+    before its end). A plan without pads has no
     Drums track (an empty drum_rack is not a rack to build_tracks, and the
     schema refuses one). Checks are left out (all on). ValueError for what
-    the blueprint cannot hold (a choke group past 16, voices outside 1-32)."""
+    the blueprint cannot hold (a choke group past 16, voices outside 1-32).
+    The tracks are named in lang (live.TRACK_NAMES; the plan's own, else
+    English)."""
     check_files(plan)
-    spec = build_spec(plan)
+    spec = build_spec(plan, lang=lang)
     t808, pads = plan["tracks"]["808"], plan["tracks"]["drums"]["pads"]
     files: dict = {}
     problems = []
@@ -135,7 +160,7 @@ def make_blueprint(plan: dict, name: str, made: str | None = None, log=print) ->
         spec = [t for t in spec if not (isinstance(t.get("instrument"), dict) and "drum_rack" in t["instrument"])]
     for track in spec:
         instrument = track.get("instrument")
-        if track["name"] == "808 (synth)":
+        if track["name"] in NAMES_808:
             if "sample_path" in t808:
                 files["808"] = {"source": _absolute(t808["sample_path"]), "name": t808["sample"],
                                 "sha1": one_shot_digest(t808["sample_path"])}
@@ -145,7 +170,7 @@ def make_blueprint(plan: dict, name: str, made: str | None = None, log=print) ->
             voices = track.pop("voices", None)
             if voices is not None:  # build_spec's None: the device's own
                 if int(voices) not in VOICES:
-                    problems.append(f"808 (synth): {voices} voices (a Simpler has 1-32)")
+                    problems.append(f"{track['name']}: {voices} voices (a Simpler has 1-32)")
                 track["voices"] = int(voices)
         elif isinstance(instrument, dict) and "drum_rack" in instrument:
             for note, sampler in instrument["drum_rack"].items():
@@ -164,7 +189,7 @@ def make_blueprint(plan: dict, name: str, made: str | None = None, log=print) ->
     length = float(plan["length_beats"])
     locators: list[dict] = []
     for n, b in plan["locators"]:
-        loc = {"name": str(n), "beat": float(round(b))}
+        loc = {"name": str(n), "beat": locator_beat(b)}
         first = next((x for x in locators if x["beat"] == loc["beat"]), None)
         if loc["beat"] >= length:
             log(f"locator {loc['name']!r} (beat {float(b):g}) left out: beat {loc['beat']:g} is at or past the "
@@ -173,7 +198,7 @@ def make_blueprint(plan: dict, name: str, made: str | None = None, log=print) ->
             locators.append(loc)
         else:
             log(f"locator {loc['name']!r} (beat {float(b):g}) left out: {first['name']!r} is at beat "
-                f"{loc['beat']:g} already (Live keeps one cue per beat)")
+                f"{loc['beat']:g} already (Live keeps one cue in one place)")
     if problems:
         raise ValueError("The plan does not make a blueprint: " + "; ".join(problems))
     out = {"format": FORMAT, "version": VERSION, "name": name, "made_by": made or made_by(),
@@ -182,16 +207,17 @@ def make_blueprint(plan: dict, name: str, made: str | None = None, log=print) ->
     return out
 
 
-def write(work: str | Path, out: str | Path | None = None, log=print) -> Path:
+def write(work: str | Path, out: str | Path | None = None, log=print, lang: str | None = None) -> Path:
     """WORK/plan.json (or a plan.json given as WORK) as a blueprint, written
     to out (default: blueprint.json beside the plan). meta records the
-    plan's SHA-1, which the build ignores."""
+    plan's SHA-1, which the build ignores. lang: the tracks' names
+    (make_blueprint)."""
     path = Path(work)
     plan_file = path / "plan.json" if path.is_dir() else path
     data = plan_file.read_bytes()
     plan = json.loads(data)
     folder = plan_file.parent
-    blueprint = make_blueprint(plan, song_name(plan, folder), log=log)
+    blueprint = make_blueprint(plan, song_name(plan, folder), log=log, lang=lang)
     blueprint["meta"] = {"plan": plan_file.name, "plan_sha1": hashlib.sha1(data).hexdigest()[:12]}
     target = Path(out) if out else folder / "blueprint.json"
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -208,8 +234,9 @@ def write(work: str | Path, out: str | Path | None = None, log=print) -> Path:
 
 def _key(name: str) -> str:
     """build_from_blueprint's name of a sampler ("808 (synth)", "Drums
-    (library) pad 36") as live-build's report names it ("808", "36")."""
-    return "808" if name == "808 (synth)" else name.rsplit(" pad ", 1)[-1]
+    (library) pad 36"; "808", "Davul pad 36" in Turkish) as live-build's
+    report names it ("808", "36")."""
+    return "808" if name in NAMES_808 else name.rsplit(" pad ", 1)[-1]
 
 
 def as_live_build(found: dict, blueprint: dict, log=print) -> dict:
@@ -278,7 +305,7 @@ def as_live_build(found: dict, blueprint: dict, log=print) -> dict:
         for key, h in wrong.items():
             log(f"{'the 808' if key == '808' else f'pad {key}'} holds {h['live']}, not the plan's {h['plan']}"
                 + (f" ({h['error']})" if "error" in h else ""))
-    voices = (checks.get("voices") or {}).get("808 (synth)")
+    voices = next((v for k, v in (checks.get("voices") or {}).items() if k in NAMES_808), None)
     if voices is not None:
         report["808_voices"] = voices
         if not voices.get("same"):
@@ -314,7 +341,7 @@ def _server():
 
 
 async def build(work: str | Path, bars: tuple[int, int] | None = None, stems_out: str | Path | None = None,
-                log=print) -> dict:
+                log=print, lang: str | None = None) -> dict:
     """live-build: WORK's plan as a blueprint (write: WORK/blueprint.json,
     or beside a plan.json given as WORK), built in the open, empty Live set
     by ableton-live-mcp's build_from_blueprint, called in-process over the
@@ -324,13 +351,15 @@ async def build(work: str | Path, bars: tuple[int, int] | None = None, stems_out
     blueprint, named by their content; with stems_out too, the excerpt is
     made here by ableton-live-mcp's own blueprint.excerpt, its stems cut
     into stems_out, and built as it is. After it: the Arrangement's loop
-    off and the 808's track selected (the playhead at 0 and the
-    Arrangement shown are build_from_blueprint's). Returns its report in
+    off, every track of the blueprint that Live left armed disarmed (the
+    report's disarmed), and the 808's track selected (the playhead at 0
+    and the Arrangement shown are build_from_blueprint's). The tracks are
+    named in lang (the plan's own, else English). Returns its report in
     live-build's keys (as_live_build). A plan the blueprint cannot hold
     ends in write's ValueError; a connection Live refuses, and a build that
     stops, in a RuntimeError that says why (live.refused;
     build_from_blueprint names the tracks it left in the set)."""
-    path = write(work, log=log)
+    path = write(work, log=log, lang=lang)
     blueprint = json.loads(path.read_text(encoding="utf-8"))
     mcp = _server()
 
@@ -372,8 +401,30 @@ async def build(work: str | Path, bars: tuple[int, int] | None = None, stems_out
             f"{excerpt['seconds'][1]:.2f} s of the plan, stems cut into {folder}")
     await call("set_song_properties", loop=False)
     overview = json.loads(await call("get_session_overview"))
-    first = next((t["index"] for t in overview["tracks"] if t["name"] == "808 (synth)"), None)
+    # Live 12.4.16 arms a MIDI track that a device lands on while it has none, and takes the arm from every
+    # other track (exclusive arm): after every build_tracks of ableton-live-mcp 2.4.2 the last MIDI track built,
+    # "vocals (notes)" (İÇERİYE, 2026-11-29; the suite's plans on 2026-11-18), was left armed. 2.5.0 puts the
+    # arms back itself; here a track this build made that Live left armed is disarmed. Only those: the set may
+    # hold empty tracks of the user's (build_from_blueprint accepts them), one perhaps armed and named as a
+    # blueprint's track. build_tracks adds its tracks after the set's, so they are the last of its report's rows
+    rows = [r["track"] for r in found.get("tracks") or []]
+    made = overview["tracks"][len(overview["tracks"]) - len(rows):] if rows else []
+    made = [t for t, name in zip(made, rows) if t["name"] == name]
+    armed = [t for t in made if t.get("arm") is True]
+    disarmed = []
+    if armed:
+        done = json.loads(await call("run_batch", stop_on_error=False, commands=[
+            {"type": "lom_set", "params": {"path": f"live_set tracks {t['index']}", "property": "arm", "value": False}}
+            for t in armed]))
+        steps = done.get("results", []) if isinstance(done, dict) else []
+        disarmed = [t["name"] for t, s in zip(armed, steps) if isinstance(s, dict) and s.get("status") != "error"]
+        for t in armed:
+            log(f"disarmed {t['name']!r}: Live armed it as its instrument landed" if t["name"] in disarmed
+                else f"could not disarm {t['name']!r}, which Live armed as its instrument landed")
+    first = next((t["index"] for t in made if t["name"] in NAMES_808), None)
     await call("select_in_live", view="arrangement", track=first or 0)
     report = as_live_build(found, blueprint, log)
+    if disarmed:
+        report["disarmed"] = disarmed
     log(json.dumps(report, ensure_ascii=False, default=str))
     return report

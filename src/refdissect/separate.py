@@ -16,6 +16,7 @@ byte-identical to its stored stems."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -50,12 +51,18 @@ def separate_many(jobs: list[tuple[str | Path, str | Path]], model: str = DEFAUL
     on a v1 beat, MPS). log(info) is called as each job finishes."""
     if not jobs:
         return []
+    jobs, decoded = _decoded(jobs)
     proc = subprocess.Popen(command(jobs, model, device, seed, shifts), stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True)
     done, tail = [], deque(maxlen=40)
     for line in proc.stdout:
         if line.startswith("{") and '"stems"' in line:
             done.append(json.loads(line))
+            source = decoded.get(len(done) - 1)
+            if source:
+                done[-1]["decoded_from"] = source
+                info = Path(jobs[len(done) - 1][1]).expanduser() / "separation.json"
+                info.write_text(json.dumps(done[-1], indent=1), encoding="utf-8")
             if log:
                 log(done[-1])
         else:
@@ -63,6 +70,21 @@ def separate_many(jobs: list[tuple[str | Path, str | Path]], model: str = DEFAUL
     if proc.wait() != 0 or len(done) != len(jobs):
         raise RuntimeError("Demucs failed:\n" + "\n".join(tail)[-2000:])
     return done
+
+
+def _decoded(jobs: list[tuple[str | Path, str | Path]]) -> tuple[list, dict[int, dict]]:
+    """The jobs with each file libsndfile cannot open replaced by its ffmpeg
+    decode in OUT_DIR/decoded/, and per such job what it was decoded from."""
+    from .audio import decode, readable
+    out, decoded = [], {}
+    for i, (audio, out_dir) in enumerate(jobs):
+        audio = Path(audio).expanduser()
+        if audio.is_file() and not readable(audio):  # a missing file is the worker's error, as before
+            wav = Path(out_dir).expanduser() / "decoded" / f"{audio.stem}.wav"
+            decoded[i] = {**decode(audio, wav), "sha256": hashlib.sha256(audio.read_bytes()).hexdigest()}
+            audio = wav
+        out.append((audio, out_dir))
+    return out, decoded
 
 
 def separate(audio: str | Path, out_dir: str | Path, model: str = DEFAULT_MODEL, device: str | None = None,

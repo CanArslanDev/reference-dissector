@@ -177,10 +177,42 @@ def _envelope(p: Params, neg: np.ndarray) -> np.ndarray:
     return amp
 
 
-def _sound(p: Params, t: np.ndarray, phi: np.ndarray, neg: np.ndarray | None = None, amp=None) -> np.ndarray:
+def _shaped(p: Params, amp, osc):
+    """The drive on amp x osc, less its value at silence (_sound's)."""
+    if not p.gritty:
+        return np.tanh(p.drive * (amp * osc + p.asym)) - np.tanh(p.drive * p.asym)
+
+    def shape(u):
+        return np.tanh(p.drive * u * (1 + p.skew * np.sign(u)))
+    return shape(amp * osc + p.asym) - shape(p.asym)
+
+
+def _dc(p: Params, amp: np.ndarray, points: int = 257, phases: int = 512) -> np.ndarray:
+    """The DC the drive adds at envelope amp: the shaped oscillator's mean
+    over a cycle at `points` levels, interpolated. Zero at
+    silence; the drive's asymmetry (asym, skew) makes it, as a Saturator's
+    does, and its offset at silence held through the loud part. İÇERİYE's
+    one-shot (drive 7.76, asym -0.022) averaged 0.103 over whole periods in
+    30-300 ms without it, 0.0025 with it. The fit scores candidates without
+    it (its NCC is read in the 808 band, which leaves DC out): the same
+    Params, the same fit."""
+    theta = 2 * np.pi * np.arange(phases) / phases
+    osc = np.sin(theta)
+    if p.grit:
+        osc = osc + p.grit * sum(6 / n * np.sin(n * theta) for n in UPPER)
+    top = float(np.max(amp)) if len(amp) else 0.0
+    levels = np.linspace(0.0, top or 1.0, points)
+    means = _shaped(p, levels[:, None], osc[None, :]).mean(axis=1)
+    return np.interp(amp, levels, means)
+
+
+def _sound(p: Params, t: np.ndarray, phi: np.ndarray, neg: np.ndarray | None = None, amp=None,
+           dc_free: bool = False) -> np.ndarray:
     """The voice at phase phi (radians) at times t: its envelope and drive,
     peak-normalized (neg: -t; amp: its envelope made already, or a Future
-    of it, waited for once the oscillator is made)."""
+    of it, waited for once the oscillator is made). dc_free: less the DC
+    the drive adds at each level of the envelope (_dc; the one-shots, not
+    the fit's candidates)."""
     if amp is None:
         amp = _envelope(p, -t if neg is None else neg)
     if not p.gritty:
@@ -194,17 +226,16 @@ def _sound(p: Params, t: np.ndarray, phi: np.ndarray, neg: np.ndarray | None = N
         osc = np.sin(phi)
         if p.grit:
             osc = osc + p.grit * sum(6 / n * np.sin(n * phi) for n in UPPER)
-
-        def shape(u):
-            return np.tanh(p.drive * u * (1 + p.skew * np.sign(u)))
-        y = shape(_made(amp) * osc + p.asym) - shape(p.asym)
+        y = _shaped(p, _made(amp), osc)
+    if dc_free:
+        y -= _dc(p, _made(amp))
     y /= np.max(np.abs(y)) or 1.0
     return y.astype(np.float32)
 
 
-def voice(p: Params, seconds: float, pitch_hz: float | None = None) -> np.ndarray:
+def voice(p: Params, seconds: float, pitch_hz: float | None = None, dc_free: bool = False) -> np.ndarray:
     """The voice, peak-normalized; pitch_hz moves the whole pitch curve (the
-    drop keeps its size in semitones)."""
+    drop keeps its size in semitones); dc_free: _sound's."""
     n = int(seconds * SR)
     t, neg = _times(n), _before(n)
     # the envelope on the second thread while this one makes the phase (_two)
@@ -213,7 +244,7 @@ def voice(p: Params, seconds: float, pitch_hz: float | None = None) -> np.ndarra
     phi *= 2 * np.pi
     phi /= SR
     phi += p.phase
-    return _sound(p, t, phi, neg, amp)
+    return _sound(p, t, phi, neg, amp, dc_free)
 
 
 def laid_out(p: Params, length: int) -> np.ndarray:
@@ -362,7 +393,7 @@ def _finished(y: np.ndarray, fade_ms: float) -> np.ndarray:
 
 def one_shot(p: Params, pitch_hz: float, seconds: float = 3.0, fade_ms: float = 10) -> np.ndarray:
     """A sample for Simpler: the voice at pitch_hz, -1 dBFS, faded out at the end."""
-    return _finished(voice(p, seconds, pitch_hz), fade_ms)
+    return _finished(voice(p, seconds, pitch_hz, dc_free=True), fade_ms)
 
 
 # ── The template's own periods ──
@@ -539,7 +570,7 @@ def _voiced(p: Params, t: np.ndarray, u: np.ndarray, start: float = 0.0, quiet: 
     """The voice at cycles u, its envelope from its start (_cycles'; before
     the one-shot's, which then fades in over FADE_IN_S), at QUIET of its
     level until RISE_S before `quiet` (s; 0: from the start)."""
-    y = _sound(p, np.maximum(t - start, 0.0), 2 * np.pi * u)
+    y = _sound(p, np.maximum(t - start, 0.0), 2 * np.pi * u, dc_free=True)
     if start < 0:
         n = int(round(FADE_IN_S * SR))
         y[:n] *= np.sin(np.linspace(0.0, np.pi / 2, n)) ** 2
@@ -567,7 +598,8 @@ def _along(p: Params, t: np.ndarray, pitch_hz: float, z: np.ndarray, last: int, 
     """The voice whose crossings, as scenarios.tuning reads them, land on
     z[:last + 1]: in each round the crossings it is made through move by
     how far the reader's nearest ones land off them (the low-pass, and the
-    DC the drive's asymmetry adds, move them 0.2-0.7 ms), those past z[last]
+    DC the drive's asymmetry added before _dc took it out, moved them
+    0.2-0.7 ms), those past z[last]
     with the last (the ease then starts from the slope the reader reads
     there), the closest kept. j: how many crossings the reader takes before
     z[0] (on the template, one: the attack's, which it leaves out)."""

@@ -950,14 +950,14 @@ def test_build_spec_and_live_build_take_bars(tmp_path, monkeypatch):
     (work / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
     calls = []
 
-    async def build(work, bars=None, stems_out=None, log=print):
-        calls.append((work, bars, stems_out))
+    async def build(work, bars=None, stems_out=None, log=print, lang=None):
+        calls.append((work, bars, stems_out, lang))
 
     monkeypatch.setattr(blueprint, "build", build)
     assert main(["live-build", str(work), "--bars", "2-4"]) == 0
     assert main(["live-build", str(work / "plan.json"), "--bars", "3", "--stems-out", "cuts"]) == 0
-    assert main(["live-build", str(work)]) == 0
-    assert calls == [(work, (2, 4), None), (work / "plan.json", (3, 3), "cuts"), (work, None, None)]
+    assert main(["live-build", str(work), "--lang", "tr"]) == 0
+    assert calls == [(work, (2, 4), None, None), (work / "plan.json", (3, 3), "cuts", None), (work, None, None, "tr")]
     for gone in (["--direct"], ["--user-library", str(tmp_path / "lib")]):
         with pytest.raises(SystemExit):
             main(["live-build", str(work), *gone])
@@ -1120,6 +1120,20 @@ def test_own_sounds_play_what_the_library_lacks(tmp_path):
         assert len(plan["tracks"]["drums"]["notes"]) == 16
 
 
+def test_a_backbone_snare_without_a_close_match_plays_its_own_sound(tmp_path):
+    """İÇERİYE's snare, once heard as a snare (detect.heard_role), is the
+    backbone: without --own-sounds it plays its closest file (a perc at NCC
+    0.72) on the snare pad; with it, its own template, on the same pad."""
+    hits = [2.0 * k + 0.5 for k in range(16)]
+    own = tmp_path / "sound_1.wav"
+    sf.write(own, np.random.default_rng(2).standard_normal(SR // 4) * 0.3, SR)
+    args = _bars(tmp_path, hits, {"found": "grid"}, {"role": "snare", "verdict": "no close match", "ncc": 0.72})
+    pads = make_plan(*args, tmp_path)["tracks"]["drums"]["pads"]
+    assert list(pads) == ["38"] and pads["38"]["path"] == args[1]["sound_1"]["top"][0]["path"]
+    pads = make_plan(*args, tmp_path, own_sounds={"sound_1": str(own)})["tracks"]["drums"]["pads"]
+    assert list(pads) == ["38"] and pads["38"]["path"] == str(own) and pads["38"]["verdict"].startswith("own sound")
+
+
 def test_an_echo_is_no_own_sound_but_a_co_hit_is(tmp_path):
     """İÇERİYE's low-band echo of the backbeat (NCC 0.22, an echo to
     layers.explain) had every hit where the hat and snare pads already
@@ -1139,3 +1153,89 @@ def test_an_echo_is_no_own_sound_but_a_co_hit_is(tmp_path):
     analysis["layers"] = {"echo": {"sound_2": 0.964}}
     plan = make_plan(analysis, matches, synth, tmp_path, own_sounds={"sound_2": str(own)})
     assert [p["template"] for p in plan["tracks"]["drums"]["pads"].values()] == ["sound_1"]
+
+
+def test_a_sound_left_out_is_listed_and_logged(tmp_path):
+    """İÇERİYE's default plan logged "262 drum notes on 1 pads" and nothing
+    of the snare (74 hits, NCC 0.72) and perc (18, 0.49) it left out for
+    want of a close match. The plan lists such a sound under
+    drums.left_out, `plan` logs it with its hits and points to
+    --own-sounds; with own sounds nothing is left out, and a plan that
+    leaves nothing out has no left_out (it is what it was)."""
+    from refdissect import pipeline
+
+    hits = [2.0 * k + 0.5 for k in range(16)]
+    args = _bars(tmp_path, hits, {"found": "residual"}, {"role": "hat", "verdict": "no close match", "ncc": 0.6})
+    plan = make_plan(*args, tmp_path)
+    assert not plan["tracks"]["drums"]["pads"] and not plan["tracks"]["drums"]["notes"]
+    assert plan["tracks"]["drums"]["left_out"] == [{"template": "sound_1", "hits": 16, "role": "hat", "ncc": 0.6,
+                                                    "closest": Path(args[1]["sound_1"]["top"][0]["path"]).name,
+                                                    "reason": "no close match"}]
+    own = tmp_path / "sound_1.wav"
+    sf.write(own, np.random.default_rng(2).standard_normal(SR // 4) * 0.3, SR)
+    assert "left_out" not in make_plan(*args, tmp_path, own_sounds={"sound_1": str(own)})["tracks"]["drums"]
+    close = _bars(tmp_path, hits, {"found": "residual"}, {"role": "hat", "verdict": "same sample", "ncc": 0.9})
+    assert "left_out" not in make_plan(*close, tmp_path)["tracks"]["drums"]
+    work = tmp_path / "work"
+    work.mkdir()
+    for name, obj in (("analysis", args[0]), ("matches", args[1])):
+        (work / f"{name}.json").write_text(json.dumps(obj), encoding="utf-8")
+    logged = []
+    pipeline.plan(work, stems_dir=tmp_path, log=logged.append)
+    assert logged[1] == ("  left out, nothing in the library close: sound_1 (16 hits, hat?, NCC 0.60); "
+                         "plan --own-sounds plays such a sound from its own template")
+
+
+def test_an_echo_heard_as_a_snare_is_no_backbone(tmp_path):
+    """İÇERİYE's low-band echo of the backbeat (NCC 0.22, an echo to
+    layers.explain) is a snare to detect.heard_role, so it is the backbone,
+    which plays its closest file even if far: with one of its hits 0.3 s
+    off the snare's it took pad 40 with HG smoking.wav and played the snare
+    a second time. An echo plays nothing, with or without own sounds, and
+    is not listed as left out."""
+    hits = [2.0 * k + 0.5 for k in range(16)]
+    analysis, matches, synth = _bars(tmp_path, hits, {"found": "grid"}, {"role": "snare", "verdict": "same sample"})
+    echo = [t + 0.002 for t in hits]
+    echo[5] += 0.3
+    analysis["templates"]["sound_2"] = {"detected_hits": 16, "clean": 1.0, "found": "grid"}
+    analysis["events"]["sound_2"] = [{"t": t, "t_attack": t, "gain": 0.2} for t in echo]
+    matches["sound_2"] = {**matches["sound_1"], "role": "snare", "verdict": "no close match", "same_as": None,
+                          "top": [{**matches["sound_1"]["top"][0], "path": "/lib/HG smoking.wav", "ncc": 0.22}]}
+    analysis["layers"] = {"echo": {"sound_2": 0.964}}
+    own = tmp_path / "sound_2.wav"
+    sf.write(own, np.random.default_rng(3).standard_normal(SR // 4) * 0.3, SR)
+    for kwargs in ({}, {"own_sounds": {"sound_2": str(own)}}):
+        drums = make_plan(analysis, matches, synth, tmp_path, **kwargs)["tracks"]["drums"]
+        assert {k: p["template"] for k, p in drums["pads"].items()} == {"38": "sound_1"}
+        assert "left_out" not in drums
+    # matched closely it plays: layers calls melodic-1's kick (NCC 0.95) an echo too
+    matches["sound_2"]["top"] = [{**matches["sound_2"]["top"][0], "ncc": 0.95}]
+    pads = make_plan(analysis, matches, synth, tmp_path)["tracks"]["drums"]["pads"]
+    assert {k: p["template"] for k, p in pads.items()} == {"38": "sound_1", "40": "sound_2"}
+
+
+def test_a_sound_whose_pads_are_full_is_listed(tmp_path):
+    """Six snares, each heard on its own moments and matched closely: the
+    snare has five pads, so the sixth (the fewest hits, the last in order)
+    is left out, listed with reason "pads full", and `plan` logs it
+    without the --own-sounds hint, which gives it no pad either."""
+    from refdissect import pipeline
+
+    analysis, matches, synth = _bars(tmp_path, [2.0 * k + 0.5 for k in range(16)], {"found": "grid"},
+                                     {"role": "snare", "verdict": "same sample"})
+    for i in range(2, 7):
+        name = f"sound_{i}"
+        times = [2.0 * k + 0.5 + 0.25 * (i - 1) for k in range(16 - i)]
+        analysis["templates"][name] = {"detected_hits": len(times), "clean": 1.0, "found": "grid"}
+        analysis["events"][name] = [{"t": t, "t_attack": t, "gain": 1.0} for t in times]
+        matches[name] = {**matches["sound_1"], "same_as": None}
+    drums = make_plan(analysis, matches, synth, tmp_path)["tracks"]["drums"]
+    assert sorted(p["template"] for p in drums["pads"].values()) == [f"sound_{i}" for i in range(1, 6)]
+    assert [(x["template"], x["reason"]) for x in drums["left_out"]] == [("sound_6", "pads full")]
+    work = tmp_path / "work"
+    work.mkdir()
+    for name, obj in (("analysis", analysis), ("matches", matches)):
+        (work / f"{name}.json").write_text(json.dumps(obj), encoding="utf-8")
+    logged = []
+    pipeline.plan(work, stems_dir=tmp_path, log=logged.append)
+    assert logged[1] == "  left out, its role's pads all taken: sound_6 (10 hits, snare?, NCC 0.97)"
