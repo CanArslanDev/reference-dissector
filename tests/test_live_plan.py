@@ -1306,3 +1306,27 @@ def test_the_planned_mix_keeps_its_headroom_under_the_ceiling(tmp_path):
         sf.write(tmp_path / f"{stem}.wav", rng.standard_normal(n) * 0.003, SR, subtype="FLOAT")
     quiet = make_plan(analysis, matches, synth, tmp_path)
     assert quiet["levels"]["headroom_db"] == 4.0 and quiet["levels"]["mix_true_peak_db"] < MIX_CEILING_DB
+
+
+def test_the_planned_mix_plays_a_stereo_pad_in_its_own_channels(tmp_path):
+    """A stereo one-shot (shots.one_shots' templates) can peak higher in one
+    channel than in its mono mix (İÇERİYE's sound_5 3.66 dB in R): Live
+    plays it in stereo, so the ceiling reads each channel. Here the left
+    channel is 2.5x the mono mix (8 dB) and the right -0.5x; their mean is
+    render_plan's drum track, which stays as it was."""
+    from refdissect.live import MIX_CEILING_DB, planned_mix, true_peak_db
+    from refdissect.render import render_plan
+    analysis, matches, synth = _fixture(tmp_path)
+    a = np.random.default_rng(0).standard_normal(SR // 4) * 0.3
+    sf.write(tmp_path / "snare.wav", np.stack([a, -0.2 * a], 1), SR, subtype="FLOAT")
+    plan = make_plan(analysis, matches, synth, tmp_path, ceiling_db=None)
+    plan["stems"], plan["tracks"]["808"] = {}, {"notes": []}  # the drums alone
+    n = 4 * SR
+    mix = planned_mix(plan, n)
+    m = render_plan(plan, tmp_path / "r", n_samples=n)
+    mono = sf.read(tmp_path / "r" / m["drums"], dtype="float64")[0][:n]
+    assert mix.mean(axis=1) == pytest.approx(mono, abs=1e-5)  # render_plan's drum track, unchanged
+    assert mix[:, 0] == pytest.approx(2.5 * mono, abs=1e-5) and mix[:, 1] == pytest.approx(-0.5 * mono, abs=1e-5)
+    assert true_peak_db(mix) == pytest.approx(true_peak_db(mono) + 20 * np.log10(2.5), abs=0.01)
+    fitted = make_plan(analysis, matches, synth, tmp_path)  # stems and 808 back: the left channel still counts
+    assert true_peak_db(planned_mix(fitted, n)) <= MIX_CEILING_DB + 1e-9

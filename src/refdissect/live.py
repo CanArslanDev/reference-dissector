@@ -867,6 +867,31 @@ def true_peak_db(x: np.ndarray, oversample: int = TP_OVERSAMPLE) -> float:
     return 20 * math.log10(max(peak, 1e-12))
 
 
+def _pad_channels(path: str | Path, start_s: float, semitones: float, live_sr: float | None,
+                  length: int) -> list[np.ndarray]:
+    """A pad's file as Live plays it in stereo: its left and right channels
+    (a mono file twice), each as render.pad_shot plays the mono mix (from
+    start_s, at semitones, through Simpler's resampler with live_sr), cut or
+    padded to `length` (pad_shot's). A stereo one-shot (shots.one_shots'
+    templates) can peak higher in one channel than in its mono mix:
+    İÇERİYE's sound_5 3.66 dB in R, sound_1 2.47 dB."""
+    import soundfile as sf
+    import soxr
+
+    from .render import as_played, simpler_play
+    x, sr = sf.read(str(path), dtype="float32", always_2d=True)
+    chans = [x[:, 0], x[:, 1]] if x.shape[1] >= 2 else [x[:, 0], x[:, 0]]
+    out = []
+    for ch in chans:
+        if live_sr:
+            y = soxr.resample(simpler_play(ch[int(round(start_s * sr)):], sr, semitones, live_sr), live_sr,
+                              SR).astype(np.float32)
+        else:
+            y = as_played(soxr.resample(ch, sr, SR).astype(np.float32) if sr != SR else ch, start_s, semitones)
+        out.append(y[:length] if len(y) >= length else np.pad(y, (0, length - len(y))))
+    return out
+
+
 def planned_mix(plan: dict, n: int) -> np.ndarray:
     """The plan's mix (n, 2) at its faders: the drum track (each pad at its
     Volume and file_db, Live's velocity law, the drum fader), the 808 track
@@ -874,9 +899,11 @@ def planned_mix(plan: dict, n: int) -> np.ndarray:
     stereo, at stems_track_db (the replicas' REF tracks; a muted one too,
     since the user may play it: vocals). A stem is replaced by the drum
     track where it has pads, the bass stem by the 808 where it plays a
-    one-shot. Each part as render.render_plan plays it (a pad's file from
+    one-shot. Each part where render.render_plan plays it (a pad's file from
     its start_s, not trimmed to its onset: the sum's peaks hang on where
-    the parts' peaks fall)."""
+    the parts' peaks fall), but each pad in its own channels as Live plays
+    a stereo file (_pad_channels), where render_plan plays its mono mix:
+    the mean of the two channels here is render_plan's drum track."""
     from .render import fader_db
     out = np.zeros((n, 2), np.float64)
     drums = plan["tracks"]["drums"]
@@ -892,8 +919,11 @@ def planned_mix(plan: dict, n: int) -> np.ndarray:
                 continue
         hits = pad_hits(plan, shots, settings)  # at the drum fader
         for key, x in shots.items():
-            out[:, 0] += pad_track(x, [h for h in hits if h["pad"] == key], n, samples(MIX_FADE_MS))
-        out[:, 1] = out[:, 0]
+            s, pad = settings[key], drums["pads"][key]
+            mine = [h for h in hits if h["pad"] == key]
+            for c, y in enumerate(_pad_channels(pad["path"], s["start_s"], s["transpose"] + s["detune_cents"] / 100,
+                                                plan.get("live_sr"), len(x))):
+                out[:, c] += pad_track(y, mine, n, samples(MIX_FADE_MS))
         replaced.add("drums")
     t808 = plan["tracks"].get("808") or {}
     if "sample_path" in t808 and t808.get("notes"):
