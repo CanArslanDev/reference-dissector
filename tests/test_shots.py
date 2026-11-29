@@ -134,6 +134,28 @@ def test_a_long_song_reads_a_bounded_number_of_hits():
     assert peak < 200e6
 
 
+def test_the_hits_read_do_not_fall_on_one_place_in_the_bar(kit):
+    """A 16th hat with another sound on each downbeat, as one template:
+    read evenly spaced, a step of a whole bar (241 hits, 16 read: every
+    16th) read only the downbeats, and the one-shot was the other sound."""
+    from types import SimpleNamespace
+
+    from conftest import burst
+    hat, down = kit["hat"], burst(11, 200, 2000, 9000, 60)
+    step, pre = 60 / 140 / 4, samples(5)
+    x = np.random.default_rng(0).standard_normal(int((241 * step + 2) * SR)).astype(np.float32) * 1e-4
+    events = []
+    for i in range(241):
+        a, y = int(round((0.5 + i * step) * SR)), down if i % 16 == 0 else hat
+        x[a:a + len(y)] += 0.5 * y
+        events.append({"t": a / SR, "gain": 1.0})
+    tp = SimpleNamespace(name="hat", audio=np.r_[np.zeros(pre), hat].astype(np.float32), band="hat")
+    one, info = shots.one_shots(x, [tp], {"hat": events}, passes=1, max_hits=16)["hat"]
+    assert info["hits"] == 16 and info["with_others"] <= info["hits"]
+    y = one[pre:pre + len(hat)]
+    assert float(y @ hat / np.linalg.norm(y) / np.linalg.norm(hat)) > 0.95
+
+
 def test_a_one_shot_ends_where_its_sound_does():
     t = np.arange(SR) / SR
     decaying = np.random.default_rng(0).standard_normal(SR) * np.exp(-t / 0.02)
