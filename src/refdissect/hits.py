@@ -176,7 +176,7 @@ def beyond(wide: np.ndarray, under: np.ndarray, max_lag_ms: float = 2) -> np.nda
     wide less under, lined up within max_lag_ms and at its least-squares
     level (none when that is negative)."""
     _, lag = ncc(wide, under, samples(max_lag_ms))
-    under = shift(under, -lag)
+    under = shift(under, lag)  # wide holds under delayed by lag (as in group())
     c = float(np.dot(wide, under) / (np.dot(under, under) or 1.0))
     return (wide - max(c, 0.0) * under).astype(np.float32)
 

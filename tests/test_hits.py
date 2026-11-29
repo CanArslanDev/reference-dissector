@@ -55,3 +55,24 @@ def test_onset_template_puts_the_attack_at_pre(kit):
     env = np.abs(t)
     first = int(np.argmax(env > 0.3 * env.max()))
     assert abs(first - PRE) <= int(0.002 * SR)
+
+
+import pytest  # noqa: E402
+from conftest import burst  # noqa: E402
+
+
+@pytest.mark.parametrize("offset", [-4, -1, 0, 1, 2, 4])
+def test_beyond_takes_out_the_sound_under_it_wherever_it_sits(offset):
+    """A snare on a hat, the hat `offset` samples later than in the hat's
+    own template: beyond() leaves the snare. Shifted the wrong way it left
+    99-100 % of the hat at any offset but 0."""
+    from refdissect.audio import shift
+    from refdissect.hits import beyond
+    n = int(0.1 * SR)
+    hat = np.zeros(n, np.float32)
+    hat[PRE:PRE + 3528] = burst(3, 80, 6000, 16000, 15)
+    snare = np.zeros(n, np.float32)
+    snare[PRE:] = burst(8, 250, 150, 9000, 60, tone_hz=190.0)[:n - PRE] * 0.3
+    left = beyond(snare + shift(hat, offset), hat)
+    assert abs(ncc(left, snare, 0)[0]) > 0.99
+    assert np.linalg.norm(left - snare) < 0.1 * np.linalg.norm(hat)
