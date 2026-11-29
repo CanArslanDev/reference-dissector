@@ -206,9 +206,14 @@ def make_blueprint(plan: dict, name: str, made: str | None = None, log=print, la
            "locators": locators, "files": files, "tracks": spec}
     # a held layer's sound (live.make_plan's hint and sound) has no place in a track (the schema refuses other
     # fields): it goes in meta, which the build ignores, by the track's name, for whoever picks its instrument
+    # Its bars are the song's (from the grid's first bar line, as analysis.json counts them): with --align-bar1
+    # the song's bar 1 lies on Live's bar lands_on_bar, and an excerpt starts elsewhere again; said, not moved
     lang = plan_lang(plan, lang)
+    moved = plan.get("align_bar1") or {}
+    counted = ("the song's bars, from its first bar line" + (f"; its bar 1 is Live's bar {moved['lands_on_bar']}"
+                                                             if moved.get("moved_beats") else ""))
     hints = {TRACK_NAMES[lang][t["layer"]].format(stem=stem_name(t["stem"], lang)):
-             {"hint": t["hint"], "bars": t.get("bars"), "sound": t.get("sound")}
+             {"hint": t["hint"], "bars": t.get("bars"), "bars_counted": counted, "sound": t.get("sound")}
              for t in plan["tracks"].get("melodic", {}).values() if t.get("hint") and t.get("layer")}
     if hints:
         out["meta"] = {"hints": hints}

@@ -375,7 +375,8 @@ def hint(found: dict) -> str:
 
 
 def run(work: str | Path, stem: str = "other", out: str | Path | None = None, log=print) -> dict:
-    """sustained_<stem>.json and midi/<stem>_sustained.mid in the work
+    """sustained_<stem>.json and midi/<stem>_sustained_raw.mid (the notes at
+    the song's beats; plan's track is midi/<stem>_sustained.mid) in the work
     folder, and the layer into melodic.json's "sustained" where there is
     one (as the melodic step puts it there), for plan."""
     import mido
@@ -402,7 +403,9 @@ def run(work: str | Path, stem: str = "other", out: str | Path | None = None, lo
             kind = "note_on" if on else "note_off"
             tr.append(mido.Message(kind, note=n["pitch"], velocity=n["velocity"] if on else 0, time=tick - now))
             now = tick
-        mid.save(work / "midi" / f"{stem}_sustained.mid")
+        # not <stem>_sustained.mid: plan writes that one (write_midi, moved with --align-bar1); this is the
+        # layer as found, at the song's beats
+        mid.save(work / "midi" / f"{stem}_sustained_raw.mid")
     if not res["bars"]:
         res.pop("sound", None)
     log(f"{stem}: sustained layer in bars {', '.join(f'{a_}-{b}' for a_, b in res['bars']) or 'none'}"

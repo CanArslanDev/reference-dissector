@@ -110,7 +110,7 @@ def test_cli_writes_the_notes_midi_and_sound(tmp_path, capsys):
                                                     "grid": GRID, "bars": [{"bar": b} for b in range(1, 11)]}))
     main(["sustained", str(work), "--stem", "other"])
     out = json.loads((work / "sustained_other.json").read_text())
-    assert out["bars"] == [[3, 6]] and (work / "midi" / "other_sustained.mid").is_file()
+    assert out["bars"] == [[3, 6]] and (work / "midi" / "other_sustained_raw.mid").is_file()
     assert set(out["sound"]["harmonics_db"]) and out["sound"]["vibrato"]["harmonic"] in range(5, 13)
     assert "sustained layer in bars 3-6" in capsys.readouterr().out
 
@@ -255,6 +255,42 @@ def test_the_melodic_step_finds_it_and_the_plan_and_blueprint_carry_it(monkeypat
     assert [t["name"] for t in en["tracks"]][:3] == ["other (notes)", "other (sustained)", "vocals (notes)"]
     written = json.loads(write(tmp_path, log=lambda _: None).read_text(encoding="utf-8"))
     assert set(written["meta"]) == {"plan", "plan_sha1", "hints"}
+    assert written["meta"]["hints"]["Diğer (uzun ses)"]["bars_counted"] == "the song's bars, from its first bar line"
+
+
+def test_the_command_leaves_the_plans_midi_alone(monkeypatch, tmp_path):
+    """plan --align-bar1 writes midi/other_sustained.mid moved onto Live's
+    bars; refdissect sustained afterwards wrote its own unmoved notes over
+    it. It writes midi/other_sustained_raw.mid (the song's beats) now, and
+    the blueprint's hints say whose bars theirs are."""
+    import mido
+
+    from refdissect import basicpitch, pipeline
+    from refdissect.blueprint import make_blueprint
+
+    x, _ = _song()
+    x = np.concatenate([np.zeros((int(0.5 * SR), 2)), x])  # bar 1 at 0.5 s: --align-bar1 moves it onto bar 2
+    stems = tmp_path / "stems"
+    stems.mkdir()
+    sf.write(stems / "other.wav", x, SR, subtype="FLOAT")
+    analysis = {"source": {"stems": str(stems), "duration_s": 24.5}, "grid": {**GRID, "phase": 0.5},
+                "bars": [{"bar": b} for b in range(1, 11)], "tuning": {"per_stem": {}, "consensus": 0.0},
+                "templates": {}, "events": {}, "notes_808": [], "sections": []}
+    (tmp_path / "analysis.json").write_text(json.dumps(analysis))
+    monkeypatch.setattr(basicpitch, "transcribe", _transcribed)
+    pipeline.melodic(tmp_path, log=lambda _: None)
+    plan = pipeline.plan(tmp_path, log=lambda _: None, align_bar1=True)
+    assert plan["align_bar1"]["moved_beats"] > 0
+    planned = (tmp_path / "midi" / "other_sustained.mid").read_bytes()
+    main(["sustained", str(tmp_path), "--stem", "other"])
+    assert (tmp_path / "midi" / "other_sustained.mid").read_bytes() == planned
+    raw = mido.MidiFile(tmp_path / "midi" / "other_sustained_raw.mid")
+    first = next(m for m in raw.tracks[0] if m.type == "note_on")
+    held = json.loads((tmp_path / "melodic.json").read_text())["sustained"]["other"]["notes"]
+    assert first.time == round(held[0]["start_time"] * 480)  # the song's beats, not moved
+    hints = make_blueprint(plan, "Song", made="t")["meta"]["hints"]["other (sustained)"]
+    assert hints["bars_counted"] == f"the song's bars, from its first bar line; its bar 1 is Live's bar " \
+                                    f"{plan['align_bar1']['lands_on_bar']}"
 
 
 def test_a_plan_without_a_held_layer_is_as_before(tmp_path):
