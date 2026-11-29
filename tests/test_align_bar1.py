@@ -95,8 +95,10 @@ def _digests(tmp_path: Path, work: Path) -> dict[str, str]:
 # What the code before the option (ffb045c) wrote for _work(tmp, 0.4): `refdissect plan WORK`, then
 # `refdissect blueprint WORK`, read by _digests. The blueprint's since 2026-11-29: its locators on the eighth of a
 # beat at or before their bar lines (blueprint.locator_beat), 0.75 and 4.75 for the plan's 0.8 and 4.8; with them
-# rounded to whole beats again it is ffb045c's (9bd46482751cec46), byte for byte
-BEFORE = {"plan.json": "ffddace6989002c1", "blueprint.json": "e781f4dde54a1fc0", "midi/808.mid": "5111faf6fc0a77af",
+# rounded to whole beats again it is ffb045c's (9bd46482751cec46), byte for byte. Plan's and blueprint's since the
+# planned mix's -6 dBTP ceiling (live.fit_ceiling): every fader 0.5 dB lower (headroom 4.5, drums -24.1, stems -4.5)
+# and levels' mix_true_peak_db and ceiling_db, nothing else (ffddace6989002c1 and e781f4dde54a1fc0 before)
+BEFORE = {"plan.json": "81edadf46b5adb36", "blueprint.json": "17b0ba5d724d8f2c", "midi/808.mid": "5111faf6fc0a77af",
           "midi/drums.mid": "7c0baaf0c1d1da49", "midi/other.mid": "ae07b43fff6f182b"}
 
 
@@ -337,6 +339,7 @@ def test_the_command_and_suite_run_pass_it_on(tmp_path, monkeypatch, capsys):
     for phase in (0.4, 0.01):
         work = _work(tmp_path / str(phase), phase)
         pipeline.plan(work, log=logged.append, align_bar1=True)
-    assert logged[1] == ("  the first bar line, at 0.4 s, moved 1.6 s (3.2 beats) later, onto Live's bar 2: "
-                         "notes, stems, locators and the end alike")
-    assert logged[3] == "  the first bar line, at 0.01 s, lies within 20 ms of Live's bar 1: nothing moved"
+    moves = [line for line in logged if line.startswith("  the first bar line")]
+    assert moves == ["  the first bar line, at 0.4 s, moved 1.6 s (3.2 beats) later, onto Live's bar 2: "
+                     "notes, stems, locators and the end alike",
+                     "  the first bar line, at 0.01 s, lies within 20 ms of Live's bar 1: nothing moved"]
