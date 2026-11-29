@@ -41,6 +41,7 @@ PEAK_MS = 50.0  # a one-shot's peak is looked for this far into it (later is ano
 BURSTS_MS = 40.0  # a clap's bursts rise again within this of its peak: no other sound (decay_end)
 FADE_MS = 10.0  # a fade-out this long after the end
 MIN_MS = 30.0  # never shorter
+MAX_HITS = 128  # hits read per sound, evenly over the song (a 4-min 16th hat: 2,226 windows of 700 ms = 3.4 GB)
 
 
 def placed_starts(x: np.ndarray, template: np.ndarray, band_name: str, times: np.ndarray,
@@ -105,7 +106,8 @@ def cut(shot: np.ndarray) -> tuple[np.ndarray, int]:
 
 
 def one_shots(x: np.ndarray, templates: list, events: dict[str, list[dict]], skip=(), held: dict | None = None,
-              window_ms: float = WINDOW_MS, passes: int = PASSES) -> dict[str, tuple[np.ndarray, dict]]:
+              window_ms: float = WINDOW_MS, passes: int = PASSES,
+              max_hits: int = MAX_HITS) -> dict[str, tuple[np.ndarray, dict]]:
     """{name: (one-shot, info)} for each template not in skip (echoes and
     views of another template: their hits are that one's). x: the drum stem,
     (channels, n) or mono; the one-shots are (n, channels), or mono for a
@@ -114,7 +116,8 @@ def one_shots(x: np.ndarray, templates: list, events: dict[str, list[dict]], ski
     {c, lag_ms}}}: the other sound name's template holds, at that level and
     lag; at each of its hits where the other has no hit of its own (one
     under a loud snare is not always found), that other is taken out there
-    at c times the hit's gain. info: hits read, length_s, and with_others:
+    at c times the hit's gain. info: hits read (at most max_hits, evenly
+    over the song), length_s, and with_others:
     how many of its hits had another sound within 15 ms (co-hits, held ones
     too). A template with no hit to read is left out."""
     mono_in = x.ndim == 1
@@ -148,31 +151,33 @@ def one_shots(x: np.ndarray, templates: list, events: dict[str, list[dict]], ski
     ends: dict[str, int] = {}
     for _ in range(passes):
         for k in names:
-            rows = []
-            for s, g in zip(*hits[k]):
-                if s < 0:
-                    continue
+            read_ = [(s, g) for s, g in zip(*hits[k]) if s >= 0]
+            if len(read_) > max_hits:  # evenly over the song: memory and time stay bounded on a long one
+                read_ = [read_[i] for i in np.linspace(0, len(read_) - 1, max_hits).round().astype(int)]
+            rows = np.empty((len(read_), n_ch, L), np.float32)
+            for r, (s, g) in enumerate(read_):
                 seg = x[:, s:s + L].astype(np.float64)
                 lo, hi = np.searchsorted(at, s - L + 1), np.searchsorted(at, s + L)
                 for s2, k2, g2 in every[lo:hi]:
                     if (k2 == k and abs(s2 - s) <= near) or k2 not in shots:
                         continue
                     d = int(s2 - s)
-                    a, b = max(0, d), min(L, d + L)
-                    seg[:, a:b] -= g2 * shots[k2][:, a - d:b - d]
-                rows.append(seg / g)
-            if rows:
+                    a, b = max(0, d), min(L, d + ends[k2])  # a shot is silent past its end
+                    if b > a:
+                        seg[:, a:b] -= g2 * shots[k2][:, a - d:b - d]
+                rows[r] = seg / g
+            if len(read_):
                 # cut where it has decayed before the others take it out: past that a median holds the hits
                 # that always follow (the next 8th hat), and an uncut shot took them out of every sound
                 # after it, twice where its own hits come that often
-                shots[k], ends[k] = cut(np.median(np.stack(rows), axis=0))
+                shots[k], ends[k] = cut(np.median(rows, axis=0).astype(np.float64))
     out = {}
     for k, shot in shots.items():
         y = shot[:, :ends[k]]
         st = hits[k][0]
         others = np.array([s for s, k2, _ in every if k2 != k], dtype=int)
         with_others = int(sum(len(others) and np.min(np.abs(others - s)) <= near for s in st))
-        info = {"hits": int(sum(s >= 0 for s in st)), "with_others": with_others,
+        info = {"hits": min(max_hits, int(sum(s >= 0 for s in st))), "with_others": with_others,
                 "length_s": round(y.shape[1] / SR, 4), "channels": n_ch}
         out[k] = (y[0].astype(np.float32) if mono_in else y.T.astype(np.float32), info)
     return out

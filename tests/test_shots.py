@@ -112,6 +112,28 @@ def test_one_shots_take_out_what_plays_with_a_sound(kit):
     assert mono.ndim == 1
 
 
+def test_a_long_song_reads_a_bounded_number_of_hits():
+    """Every hit kept a 700 ms stereo window: a 4-minute 16th hat (2,226
+    hits) peaked at 3.4 GB. At most MAX_HITS are read, evenly over the song,
+    in float32: here 90 s of 16ths at 140 BPM (826 hits) peaked at 1,274 MB
+    before, 127 MB now."""
+    import tracemalloc
+    from types import SimpleNamespace
+    rng = np.random.default_rng(0)
+    x = (rng.standard_normal((2, 90 * SR)) * 0.01).astype(np.float32)
+    tpl = rng.standard_normal(samples(350)).astype(np.float32)
+    times = np.arange(0.5, 89.0, 60 / 140 / 4)
+    events = {"hat": [{"t": float(t), "gain": 0.5} for t in times]}
+    tracemalloc.start()
+    try:
+        got = shots.one_shots(x, [SimpleNamespace(name="hat", audio=tpl, band="hat")], events, passes=2)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert len(times) > 3 * shots.MAX_HITS and got["hat"][1]["hits"] == shots.MAX_HITS
+    assert peak < 200e6
+
+
 def test_a_one_shot_ends_where_its_sound_does():
     t = np.arange(SR) / SR
     decaying = np.random.default_rng(0).standard_normal(SR) * np.exp(-t / 0.02)
