@@ -233,6 +233,14 @@ def test_the_melodic_step_finds_it_and_the_plan_and_blueprint_carry_it(monkeypat
     assert any("other   sustained layer in bars 3-6" in line for line in logs)
     assert len(out["stems"]["other"]["notes"]) == 14  # melodic.json keeps what Basic Pitch heard
     assert json.loads((tmp_path / "melodic.json").read_text())["sustained"]["other"]["home"] == 68
+    # the piano is one loop (melodic.consensus): plan plays its G#4 on 16th 3 of each bar, the pad's left out
+    looped = pipeline.plan(tmp_path, log=lambda _: None)["tracks"]["melodic"]["other"]
+    assert out["stems"]["other"]["loop"]["period_bars"] == 2
+    assert [n["start_time"] for n in looped["notes"]] == [4 * b + 0.75 for b in range(10)]
+    # read as transcribed (a melodic.json from before the loop), the pad's doubles leave the stem's track
+    m = json.loads((tmp_path / "melodic.json").read_text())
+    del m["stems"]["other"]["loop"]
+    (tmp_path / "melodic.json").write_text(json.dumps(m))
     logs = []
     plan = pipeline.plan(tmp_path, log=logs.append, lang="tr")
     tracks = plan["tracks"]["melodic"]

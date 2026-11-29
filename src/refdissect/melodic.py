@@ -20,6 +20,9 @@ the notes that go to Live, `chord` (melodia on) kept for the pads. Per stem:
   in the plan; no quantization unless a snap tolerance is given (`to_beats`).
 - loop voting where a section's notes repeat (`note_loops`, `vote`); a note
   is put back only where the stem sounds at its pitch.
+- one loop through the song (`consensus`, melodic.json's "loop", which plan
+  plays): where other, piano or guitar repeats all song, the loop voted
+  over the bars the drums mask least, played in every bar that sounds like it.
 
 Chords (`chords`): Basic Pitch's note posteriorgram of the melodic stems
 summed into pitch classes per 8th note, matched against 14 chord qualities,
@@ -67,6 +70,9 @@ CHORD_STEMS = ("other", "piano", "guitar")  # a rap vocal names no chord
 # the 808 bleeds into them, not into a vocal, whose own low notes it would
 # cut (HAYIR DEMELIYDIM: 458 of 768 vocal notes under the first rule's floor)
 FLOOR_STEMS = ("other", "piano", "guitar")
+# the stems read as one loop through the song where their notes repeat (consensus): an instrument's
+# accompaniment, not a vocal, whose repeats (a hook) are sung differently each time
+LOOP_STEMS = ("other", "piano", "guitar")
 
 # Harte qualities (add9 is maj(9), 6 is maj6), intervals from the root
 QUALITIES = {"maj": (0, 4, 7), "min": (0, 3, 7), "7": (0, 4, 7, 10), "maj7": (0, 4, 7, 11),
@@ -350,6 +356,194 @@ def _restored(cluster: list[tuple], bar: int, grid: Grid) -> dict:
             "amplitude": round(float(np.median([e[3]["amplitude"] for e in cluster])), 4), "voted": "restored"}
 
 
+# ── One loop through the song ────────────────────────────────────────────────
+
+def bar_levels(x: np.ndarray, grid: Grid, n_bars: int, sr: int = SR) -> np.ndarray:
+    """Each bar's RMS level (dB) of x (mono or channels first), bars 0-based
+    from the grid's first bar line; -120 where the audio has none."""
+    y = np.asarray(x, dtype=np.float64)
+    y = y.mean(axis=0) if y.ndim > 1 else y
+    out = np.full(n_bars, -120.0)
+    for b in range(n_bars):
+        a, e = (max(0, int((grid.phase + k * grid.bar) * sr)) for k in (b, b + 1))
+        if e > a and a < len(y):
+            out[b] = 10 * np.log10(np.mean(y[a:e] ** 2) + 1e-12)
+    return out
+
+
+def bar_chroma(x: np.ndarray, grid: Grid, n_bars: int, sr: int = SR) -> np.ndarray:
+    """Chroma of x per bar and 16th: (n_bars, steps_per_bar, 12), the mean
+    of librosa's CQT chroma over each 16th. Kept in time order, so two bars
+    with the same chords but other figures differ (a mean per bar, İÇERİYE's
+    variation bars 16 and 36 scored 0.81-0.91 against the loop, among the
+    0.74-0.99 of the bars that play it)."""
+    y = np.asarray(x, dtype=np.float32)
+    y = y.mean(axis=0) if y.ndim > 1 else y
+    hop = 512
+    C = librosa.feature.chroma_cqt(y=y, sr=sr, hop_length=hop)
+    t = librosa.frames_to_time(np.arange(C.shape[1]), sr=sr, hop_length=hop)
+    spb = grid.steps_per_bar
+    out = np.zeros((n_bars, spb, 12))
+    for b in range(n_bars):
+        for s in range(spb):
+            t0 = grid.phase + b * grid.bar + s * grid.step
+            m = (t >= t0) & (t < t0 + grid.step)
+            if m.any():
+                out[b, s] = C[:, m].mean(axis=1)
+    return out
+
+
+def _cos(a: np.ndarray, b: np.ndarray) -> float:
+    a, b = a.ravel(), b.ravel()
+    return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
+
+
+def song_period(by_bar: dict[int, list[dict]], grid: Grid, n_bars: int, chroma: np.ndarray | None = None,
+                periods=(1, 2, 4, 8), min_similarity: float = 0.35, margin: float = 0.05,
+                chroma_margin: float = 0.02) -> tuple[int | None, float]:
+    """The period (bars) the stem's notes repeat with across the whole song:
+    the mean note_similarity of bar b and b + period over the bars where
+    either has notes, the shortest within margin of the best, None under
+    min_similarity (as loop_groups, per section). With chroma (bar_chroma),
+    of the periods reaching min_similarity, the shortest whose bars sound
+    alike (mean cosine of bar b and b + period) within chroma_margin of the
+    most alike: a figure the transcription reads the same over two chords
+    (a note on one 16th of every bar) repeats every bar in its notes and
+    every two in its sound, and a pad heard in some bars (as notes) puts
+    the notes' best period at 1 bar (0.93, 2 bars 0.83).
+    İÇERİYE: other 0.06 / 0.47 / 0.40 / 0.37 for 1 / 2 / 4 / 8 bars (its
+    piano loop is 2 bars, half its bars thinned by the drums), vocals
+    0.06 / 0.04 / 0.04; chroma at 1 / 2 / 4 bars 0.61 / 0.93 / 0.92."""
+    scored = []
+    for p in periods:
+        sims = [note_similarity(by_bar.get(b, []), by_bar.get(b + p, []), b, b + p, grid)
+                for b in range(n_bars - p) if by_bar.get(b) or by_bar.get(b + p)]
+        if len(sims) >= 2:
+            scored.append((float(np.mean(sims)), p))
+    best = max((s for s, _ in scored), default=0.0)
+    if best < min_similarity:
+        return None, round(best, 3)
+    sim = {p: s for s, p in scored}
+    if chroma is None:
+        period = min(p for s, p in scored if s >= best - margin)
+    else:
+        near = sorted(p for s, p in scored if s >= min_similarity)
+        alike = {p: float(np.mean([_cos(chroma[b], chroma[b + p]) for b in range(len(chroma) - p)])) for p in near}
+        period = min(p for p in near if alike[p] >= max(alike.values()) - chroma_margin)
+    return period, round(sim[period], 3)
+
+
+def _pattern(by_bar: dict[int, list[dict]], grid: Grid, bars: list[int]) -> list[dict]:
+    """A loop position's notes voted over its repeats (bars): a note is its
+    pitch on a 16th of the bar, kept when it is in at least half of them,
+    at the median place (micro-timing kept), length, amplitude and onset."""
+    spb = grid.steps_per_bar
+    found: dict[tuple[int, int], dict[int, dict]] = {}
+    for b in bars:
+        for n in by_bar.get(b, []):
+            o = _offset(n, grid, b)
+            key = (min(spb - 1, max(0, int(round(o / grid.step)))), n["pitch"])
+            found.setdefault(key, {}).setdefault(b, n)  # one per bar: a roll on one 16th counts once
+    out = []
+    for (step, pitch), heard in sorted(found.items()):
+        if 2 * len(heard) < len(bars):
+            continue
+        ns = list(heard.values())
+        out.append({"step": step, "pitch": pitch, "heard": len(heard), "of": len(bars),
+                    "offset": float(np.median([_offset(n, grid, b) for b, n in heard.items()])),
+                    "length": float(np.median([n["end"] - n["t"] for n in ns])),
+                    "amplitude": round(float(np.median([n["amplitude"] for n in ns])), 4),
+                    "onset": round(float(np.median([n.get("onset", 0.0) for n in ns])), 4)})
+    return out
+
+
+SILENT_DB = -90.0  # a bar this quiet (RMS) plays nothing
+
+
+def consensus(notes: list[dict], grid: Grid, x: np.ndarray, masker: np.ndarray | None = None,
+              clean_db: float = 10.0, min_reps: int = 3, min_match: float = 0.85,
+              gate_db: float = 12.0) -> tuple[list[dict] | None, dict]:
+    """A stem that plays one loop all song, as that loop: its period over the
+    whole song (song_period), each loop position's notes voted over its
+    repeats (_pattern), and every bar that plays the loop given those notes;
+    a bar that plays something else (a variation, a fill, another part)
+    keeps its own. Returns the notes (None where the stem has no period: a
+    vocal, a melody that does not repeat; or where no bar plays the loop)
+    and what was done.
+
+    The repeats that vote are the bars where the stem is least masked: with
+    `masker` (the drum stem), the bars whose drum level less the stem's is
+    clean_db or more under that difference's median over the bars that
+    play; where a loop position has fewer than min_reps of those, all its
+    bars that play vote. İÇERİYE: the drums sit -4 to +4 dB of the piano in
+    38 bars and 14 to 56 dB under it in the other 22; Basic Pitch read 6-10
+    piano notes a bar under the drums and 17-31 without them. Voted over
+    those 22 (12 and 9 repeats left after the chroma check), the pattern
+    holds 29 of the 30 notes of a consensus made by hand over 17 of them,
+    none other (the one missing in 5 of 12).
+
+    A bar plays when its level is within gate_db of the median bar's (as
+    vote's level check), and plays the loop when its chroma per 16th
+    (bar_chroma; it does not count notes, which the masking thins) has a
+    cosine of min_match or more with the mean of the voting repeats at its
+    position (itself left out). The repeats that miss it are left out of
+    the vote. İÇERİYE: bars 16 and 36, the variations, 0.78 and 0.76; the
+    other 58 bars 0.91-0.99 (the last bar 0.92, filled; the hand-made
+    consensus had kept it). The vocal stem's bars are 0.85-0.91 alike with
+    no loop in its notes: the period is found by the notes, and the chroma
+    only tells bars apart."""
+    n_bars = int(np.ceil(max(0.0, np.shape(x)[-1] / SR - grid.phase) / grid.bar))  # those that start in the audio
+    by_bar = bar_notes(notes, grid)
+    report: dict = {"period_bars": None}
+    chroma = bar_chroma(x, grid, n_bars)
+    period, similarity = song_period(by_bar, grid, n_bars, chroma)
+    report["similarity"] = similarity
+    if period is None:
+        return None, report
+    level = bar_levels(x, grid, n_bars)
+    plays = [b for b in range(n_bars) if level[b] >= max(np.median(level) - gate_db, SILENT_DB)]
+    if not plays:
+        return None, report
+    clean = set(plays)
+    if masker is not None:
+        over = bar_levels(masker, grid, n_bars) - level
+        clean = {b for b in plays if over[b] <= np.median(over[plays]) - clean_db}
+    reps = {}
+    for k in range(period):
+        at = [b for b in plays if b % period == k]
+        quiet = [b for b in at if b in clean]
+        reps[k] = quiet if len(quiet) >= min_reps else at
+
+    def match(b: int, k: int) -> float:
+        others = [c for c in reps[k] if c != b]
+        return _cos(chroma[b], chroma[others].mean(axis=0)) if others else 1.0
+    for k in range(period):  # the repeats that play something else do not vote
+        kept = [b for b in reps[k] if match(b, k) >= min_match]
+        reps[k] = kept if len(kept) >= 2 else reps[k]
+    patterns = {k: _pattern(by_bar, grid, reps[k]) for k in range(period)}
+    scores = {b: round(match(b, b % period), 3) for b in plays}
+    filled = [b for b in plays if scores[b] >= min_match and len(reps[b % period]) >= 2]
+    report.update({
+        "period_bars": period,
+        "repeats": [[b + 1 for b in reps[k]] for k in range(period)],
+        "pattern": [[{k2: (round(v, 4) if isinstance(v, float) else v) for k2, v in p.items()}
+                     for p in patterns[k]] for k in range(period)],
+        "filled": [b + 1 for b in filled],
+        "kept": [b + 1 for b in plays if b not in filled],
+        "match": {str(b + 1): s for b, s in scores.items()},
+        "min_match": min_match})
+    if not filled or not any(patterns.values()):
+        return None, report
+    out = [n for b, ns in by_bar.items() if b not in filled for n in ns]
+    for b in filled:
+        start = grid.phase + b * grid.bar
+        for p in patterns[b % period]:
+            t = max(0.0, start + p["offset"])
+            out.append({"t": round(t, 4), "end": round(t + p["length"], 4), "pitch": p["pitch"],
+                        "amplitude": p["amplitude"], "onset": p["onset"], "bend": [], "voted": "loop"})
+    return sorted(out, key=lambda n: (n["t"], n["pitch"])), report
+
+
 # ── Chords ───────────────────────────────────────────────────────────────────
 
 def span_starts(grid: Grid, duration: float, step_beats: float) -> np.ndarray:
@@ -551,6 +745,14 @@ def stem_notes(raw: list[dict], x: np.ndarray, grid: Grid, tuning: float = 0.0, 
     report: list[dict] = []
     if voting and sections:
         notes, report = vote(notes, grid, note_loops(notes, grid, sections), drop_below=drop_below, level=meter)
+    return _rows(notes, meter, grid, tuning, snap_ms), report
+
+
+def _rows(notes: list[dict], meter, grid: Grid, tuning: float, snap_ms: float | None) -> list[dict]:
+    """melodic.json's rows: levels and velocities measured in the stem
+    (meter: level_meter), places in beats."""
+    if not notes:
+        return []
     levels = meter(notes)
     fill = float(np.nanmedian(levels)) if np.isfinite(levels).any() else -60.0
     levels = np.where(np.isfinite(levels), levels, fill)
@@ -570,16 +772,35 @@ def stem_notes(raw: list[dict], x: np.ndarray, grid: Grid, tuning: float = 0.0, 
         if n.get("voted"):
             row["voted"] = n["voted"]
         out.append(row)
-    return out, report
+    return out
+
+
+def stem_loop(raw: list[dict], x: np.ndarray, grid: Grid, tuning: float = 0.0, snap_ms: float | None = None,
+              masker: np.ndarray | None = None) -> dict | None:
+    """The stem as one loop through the song (consensus), from the worker's
+    raw notes (before the per-section vote): melodic.json's "loop", whose
+    notes plan plays instead of the transcription's. None where the notes
+    have no period."""
+    notes = [{"t": n["start_s"], "end": n["end_s"], "pitch": n["midi"], "amplitude": n["amplitude"],
+              "onset": n.get("onset", 0.0), "bend": n.get("bend", [])} for n in raw]
+    if not notes:
+        return None
+    looped, report = consensus(notes, grid, x, masker)
+    if looped is None:
+        return {**report, "notes": []}
+    return {**report, "notes": _rows(looped, level_meter(x, tuning), grid, tuning, snap_ms)}
 
 
 def build(analysis: dict, transcribed: dict[str, dict], audio: dict[str, np.ndarray],
           note_pgs: dict[str, np.ndarray], snap_ms: float | None = None, voting: bool = True,
-          drop_below: float | None = None, tunings: dict[str, float] | None = None) -> dict:
+          drop_below: float | None = None, tunings: dict[str, float] | None = None,
+          masker: np.ndarray | None = None) -> dict:
     """melodic.json from the worker's output per stem (transcribed: its JSON,
     notes per preset, on A440 when the worker took the stem's tuning out),
     the stems' audio and the posteriorgrams of the chord stems. tunings: per
-    stem, the tuning the worker took out (default: analysis.json's)."""
+    stem, the tuning the worker took out (default: analysis.json's). With
+    voting, each of LOOP_STEMS also gets its "loop" (stem_loop; masker: the
+    drum stem, whose quiet bars vote)."""
     g = analysis["grid"]
     # the bars sections count: from the first bar line (phase), in the meter (a 6/8 bar is 6 eighths)
     grid = Grid(g["bpm"], g["phase"], g.get("beats_per_bar", 4), g.get("beat_unit", 4))
@@ -593,6 +814,10 @@ def build(analysis: dict, transcribed: dict[str, dict], audio: dict[str, np.ndar
         out["stems"][stem] = {"tuning_cents": int(round(100 * st)), "notes": notes, "voting": report,
                               "chord_preset": [{"t": n["start_s"], "end": n["end_s"], "pitch": n["midi"],
                                                 "amplitude": n["amplitude"]} for n in t["notes"].get("chord", [])]}
+        if voting and stem in LOOP_STEMS:
+            loop = stem_loop(t["notes"]["melodic"], audio[stem], grid, st, snap_ms, masker)
+            if loop is not None:
+                out["stems"][stem]["loop"] = loop
     used = [s for s in CHORD_STEMS if s in note_pgs]
     if used:
         played = [{"t": n["start_s"], "end": n["end_s"], "pitch": n["midi"]}

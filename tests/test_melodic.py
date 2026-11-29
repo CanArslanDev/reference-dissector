@@ -393,3 +393,114 @@ def test_melodic_step_and_the_plan(monkeypatch, tmp_path):
     spec = {t["name"]: t for t in build_spec(plan)}
     assert spec["other (notes)"]["mute"] is True and spec["other (notes)"]["clips"][0]["notes"] == track["notes"]
     assert (tmp_path / "midi" / "other.mid").is_file()
+
+
+# ── One loop through the song (consensus) ────────────────────────────────────
+
+LOOP_P = ((0.0, 60), (0.0, 64), (0.5, 67), (1.0, 72), (1.5, 67))  # bars 1, 3, 5, ... (2 s at 120 BPM)
+LOOP_Q = ((0.0, 57), (0.0, 60), (0.5, 64), (1.0, 69), (1.25, 64))  # bars 2, 4, 6, ...
+VARIATION = ((0.0, 62), (0.0, 65), (0.5, 69), (1.0, 74))
+DRUM_BARS = range(3, 13)  # 0-based: the drums play in 10 of the 16 bars
+
+
+def loop_song(bars=16, variation=None, noise=False, seed=0):
+    """İÇERİYE's piano in small: a 2-bar loop all song (LOOP_P, LOOP_Q), the
+    drums (noise, in their own stem) in DRUM_BARS, where the transcription
+    hears only the first two notes of each bar (masked); `variation`, a bar
+    (0-based) that plays VARIATION instead, heard in full. With noise, every
+    bar's notes up to 12 ms off and one wrong note a bar on a random 16th.
+    Returns (analysis, the worker's notes, other.wav, drums.wav)."""
+    rng = np.random.default_rng(seed)
+    played, heard = [], []
+    for b in range(bars):
+        figure = VARIATION if b == variation else (LOOP_P if b % 2 == 0 else LOOP_Q)
+        played += [(2.0 * b + o, p) for o, p in figure]
+        for i, (o, p) in enumerate(figure):
+            if i < 2 or b not in DRUM_BARS or b == variation:
+                heard.append((2.0 * b + o + (rng.uniform(-0.012, 0.012) if noise else 0.0), p))
+        if noise:
+            heard.append((2.0 * b + 0.125 * int(rng.integers(16)), int(rng.integers(48, 85))))
+    x = render([(t, p, 0.3) for t, p in played], 2.0 * bars)
+    drums = np.zeros_like(x)
+    for b in DRUM_BARS:
+        drums[int(2.0 * b * SR):int(2.0 * (b + 1) * SR)] = 0.3 * rng.standard_normal(2 * SR)
+    raw = [{"start_s": max(0.0, t), "end_s": t + 0.3, "midi": p, "amplitude": 0.5, "onset": 0.8, "bend": []}
+           for t, p in sorted(heard)]
+    analysis = {"grid": {"bpm": 120.0, "phase": 0.0, "beats_per_bar": 4, "beat_unit": 4}, "sections": [],
+                "notes_808": [], "source": {"duration_s": 2.0 * bars}, "tuning": {"consensus": 0.0}}
+    return analysis, raw, x, drums
+
+
+def _by_bar(notes):
+    """(16th, pitch) per bar (0-based) of notes in seconds (120 BPM, bar 1 at 0 s)."""
+    out = {}
+    for n in notes:
+        b = int((n["t"] + 0.05) // 2.0)
+        out.setdefault(b, set()).add((round((n["t"] - 2.0 * b) / 0.125), n["pitch"]))
+    return out
+
+
+def _figure(figure):
+    return {(round(o / 0.125), p) for o, p in figure}
+
+
+def _loop(analysis, raw, x, drums):
+    return M.build(analysis, {"other": {"notes": {"melodic": raw}}}, {"other": x}, {}, masker=drums)
+
+
+def test_a_loop_masked_by_the_drums_is_played_whole():
+    """The drums hide three of each bar's five notes in 10 of 16 bars; the
+    bars without them vote, and every bar gets the loop's five. Voted over
+    all bars, the masked notes (heard in 6 of 16) were lost; per section
+    (melodic.vote) nothing is put back where no repeat heard them."""
+    analysis, raw, x, drums = loop_song()
+    out = _loop(analysis, raw, x, drums)
+    loop = out["stems"]["other"]["loop"]
+    assert loop["period_bars"] == 2 and loop["repeats"] == [[1, 3, 15], [2, 14, 16]]
+    assert loop["filled"] == list(range(1, 17)) and loop["kept"] == []
+    by_bar = _by_bar(loop["notes"])
+    assert all(by_bar[b] == _figure(LOOP_P if b % 2 == 0 else LOOP_Q) for b in range(16))
+    assert len(out["stems"]["other"]["notes"]) == len(raw)  # melodic.json keeps the transcription
+    blind, _ = M.consensus([{"t": n["start_s"], "end": n["end_s"], "pitch": n["midi"], "amplitude": 0.5,
+                             "onset": 0.8, "bend": []} for n in raw], Grid(120.0, 0.0), x)
+    assert len(_by_bar(blind)[0]) == 2  # no masker: every bar votes, the drums' bars outvote
+
+
+def test_the_loop_leaves_out_a_bars_own_transcription_errors():
+    """Notes up to 12 ms off and a wrong note on a random 16th in every bar:
+    the loop holds each bar's figure alone, each note at its median place."""
+    loop = _loop(*loop_song(noise=True))["stems"]["other"]["loop"]
+    by_bar = _by_bar(loop["notes"])
+    assert all(by_bar[b] == _figure(LOOP_P if b % 2 == 0 else LOOP_Q) for b in range(16))
+    assert all(abs(p["offset"] - 0.125 * p["step"]) <= 0.012 for k in loop["pattern"] for p in k)
+
+
+def test_a_variation_bar_keeps_its_own_notes():
+    """Bar 10 plays another figure (under the drums): it does not sound like
+    the loop (chroma), so it keeps the notes heard there; the rest play the loop."""
+    loop = _loop(*loop_song(variation=9))["stems"]["other"]["loop"]
+    assert loop["kept"] == [10] and loop["match"]["10"] < 0.85 <= min(v for b, v in loop["match"].items() if b != "10")
+    by_bar = _by_bar(loop["notes"])
+    assert by_bar[9] == _figure(VARIATION) and by_bar[11] == _figure(LOOP_Q)
+
+
+def test_a_melody_that_does_not_repeat_is_left_as_heard(tmp_path):
+    """Another pitch on every 16th of every bar: no period, no loop notes,
+    and plan plays the transcription; given loop notes, plan plays those."""
+    from test_live_plan import _fixture
+
+    from refdissect.live import make_plan
+    rng = np.random.default_rng(3)
+    played = [(0.25 * k, int(rng.integers(55, 80))) for k in range(64)]
+    raw = [{"start_s": t, "end_s": t + 0.2, "midi": p, "amplitude": 0.5, "onset": 0.8, "bend": []} for t, p in played]
+    analysis = {"grid": {"bpm": 120.0, "phase": 0.0, "beats_per_bar": 4, "beat_unit": 4}, "sections": [],
+                "notes_808": [], "source": {"duration_s": 16.0}, "tuning": {"consensus": 0.0}}
+    out = M.build(analysis, {"other": {"notes": {"melodic": raw}}},
+                  {"other": render([(t, p, 0.3) for t, p in played], 16.0)}, {})
+    assert out["stems"]["other"]["loop"]["period_bars"] is None and out["stems"]["other"]["loop"]["notes"] == []
+    a, matches, synth = _fixture(tmp_path)
+    keys = ("pitch", "start_time", "duration", "velocity")
+    as_heard = make_plan(a, matches, synth, tmp_path, melodic=out)["tracks"]["melodic"]["other"]["notes"]
+    assert [n["start_time"] for n in as_heard] == [n["start_time"] for n in out["stems"]["other"]["notes"]]
+    out["stems"]["other"]["loop"]["notes"] = [{k: n[k] for k in keys} for n in out["stems"]["other"]["notes"][:3]]
+    assert len(make_plan(a, matches, synth, tmp_path, melodic=out)["tracks"]["melodic"]["other"]["notes"]) == 3

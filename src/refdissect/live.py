@@ -557,7 +557,9 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
     and render of the plan, its Volume and the drum fader make it up
     (scale_files_to_full), and the build plays a copy scaled so (the
     blueprint's gain_db). With melodic
-    (melodic.json), each tonal stem's notes get a MIDI track, and a held
+    (melodic.json), each tonal stem's notes get a MIDI track (the stem's
+    "loop" notes where melodic found it plays one loop all song:
+    melodic.consensus), and a held
     layer found under one (melodic.json's "sustained": sustained.py) a
     track of its own, "<stem>_sustained" (SUSTAINED_KEY), with its bars,
     its sound (describe's harmonics, side over mid, vibrato) and a hint in
@@ -754,8 +756,10 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
     for stem in dict.fromkeys([*tonal, *held]):
         info = tonal.get(stem)
         if info is not None:  # a held layer's notes that Basic Pitch read too play on its own track only
-            drop = set(doubled(info["notes"], held[stem], g)) if stem in held else set()
-            notes = [{k: n[k] for k in keys} for i, n in enumerate(info["notes"]) if i not in drop]
+            # a stem that plays one loop all song plays it (melodic.consensus), not each bar as transcribed
+            played = (info.get("loop") or {}).get("notes") or info["notes"]
+            drop = set(doubled(played, held[stem], g)) if stem in held else set()
+            notes = [{k: n[k] for k in keys} for i, n in enumerate(played) if i not in drop]
             plan["tracks"].setdefault("melodic", {})[stem] = {"instrument": MELODIC_INSTRUMENT,
                                                               "cents": info.get("tuning_cents", 0),
                                                               "notes": no_overlaps(notes, None),

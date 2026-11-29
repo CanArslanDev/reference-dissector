@@ -843,7 +843,9 @@ def melodic(work: str | Path, stems_dir: str | Path | None = None, min_hz: float
         if s in mel.CHORD_STEMS:
             with np.load(run["stems"][s]["posteriorgram"]) as z:
                 pgs[s] = z["note"].astype(np.float32)
-    out = mel.build(analysis, transcribed, audio, pgs, snap_ms, voting, drop_below, tunings)
+    drums = stems_dir / "drums.wav"  # masks the tonal stems' notes (melodic.consensus)
+    out = mel.build(analysis, transcribed, audio, pgs, snap_ms, voting, drop_below, tunings,
+                    masker=read(drums) if drums.is_file() else None)
     floor_from = "808" if top is not None else ("parameter" if min_hz else None)
     out["source"] = {"stems": str(stems_dir), "model": run["model"], "backend": run["backend"],
                      "python": run["python"], "settings": {"presets": PRESETS, "files": files},
@@ -853,11 +855,33 @@ def melodic(work: str | Path, stems_dir: str | Path | None = None, min_hz: float
                             f"({r['too_quiet']} too quiet), {r['dropped']} dropped"
                             for r in info["voting"]) or "no loop"
         log(f"  {s:7s} {len(info['notes']):4d} notes ({changed})")
+        loop = info.get("loop")
+        if loop and loop["notes"]:
+            reps = " / ".join(str(len(r)) for r in loop["repeats"])
+            log(f"  {s:7s} one loop of {loop['period_bars']} bars through the song (note similarity "
+                f"{loop['similarity']}): {reps} repeats voted, {sum(len(p) for p in loop['pattern'])} notes kept; "
+                f"{len(loop['filled'])} bars filled, {len(loop['kept'])} kept as played "
+                f"({_bar_runs(loop['kept']) or 'none'}): {len(loop['notes'])} notes for plan")
+        elif loop:
+            log(f"  {s:7s} not one loop through the song (note similarity {loop['similarity']}"
+                + (f"; period {loop['period_bars']} bars, but no bar matches it" if loop["period_bars"] else "")
+                + "): plan plays the notes as transcribed")
     if "chords" in out:
         log(f"  chords: {len(out['chords']['segments'])} segments")
     out["sustained"] = sustained(analysis, stems_dir, log)
     _save(work / "melodic.json", out)
     return out
+
+
+def _bar_runs(bars: list[int]) -> str:
+    """Bars as runs: 1-4, 16, 36."""
+    runs: list[list[int]] = []
+    for b in sorted(bars):
+        if runs and b == runs[-1][1] + 1:
+            runs[-1][1] = b
+        else:
+            runs.append([b, b])
+    return ", ".join(f"{a}-{z}" if z > a else str(a) for a, z in runs)
 
 
 def sustained(analysis: dict, stems_dir: str | Path, log=print) -> dict:
