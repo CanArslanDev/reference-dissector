@@ -67,6 +67,16 @@ SNARE_MID = 0.15  # a "hat" on a hat that adds this share from 150 to 1500 Hz be
 COHIT = 0.8  # a "hat" with this share of its hits on a hat candidate's is read beyond that hat (heard_role)
 STEP_GAP = 0.1  # hits this much nearer their own steps' average than the others': two sounds (steps_apart)
 STEP_BANDS = ("snare",)  # where a place's group is split by step (steps_apart)
+# a "snare" with under this share of its hits on a beat other than the bar's first is a perc (heard_role):
+# İÇERİYE's perc plays only the 16th before the bar (0 of 19), every dev-suite snare 1.0
+OFF_BEAT = 0.25
+# a layer on a snare's hits that adds under this share from 150 to 400 Hz beyond that snare is a clap
+# (clap_layers): Trap Kit one-shots alone hold 0.00-0.01 there (quartiles) as claps, 0.04-0.34 as snares;
+# İÇERİYE's clap 0.01
+CLAP_BODY = 0.05
+# and what it adds beyond that snare is this share of what its hits add or more (clap_layers): İÇERİYE's
+# snare read against its own lone hits adds 0.05, the clap layer on it 0.38
+CLAP_BEYOND = 0.1
 RESIDUAL_MS = 10  # an onset this close to a template's hit is explained by it
 # How far before an onset-strength peak its start is looked for: a kick's
 # body peaks in the low band 30-32 ms after its click when it comes late
@@ -169,7 +179,18 @@ def _added(x: np.ndarray, starts, gap_ms: float = 10, span_ms: float = 60) -> tu
     return np.array(rows).reshape(len(rows), n // 2 + 1), np.fft.rfftfreq(n, 1 / SR)
 
 
-def heard_role(x: np.ndarray, g: Group, hats: list[Group] = ()) -> str:
+def on_beats(grid: Grid, starts) -> float:
+    """The share of starts (samples) on a beat of the bar other than its
+    first: a quarter note, in 6/8 and 12/8 a dotted quarter (an eighth in
+    other meters of eighths)."""
+    if not len(starts):
+        return 0.0
+    per_beat = 6 if grid.beat_unit == 8 and grid.beats_per_bar % 3 == 0 else 16 // grid.beat_unit
+    slot = grid.step_in_bar(np.asarray(starts) / SR)
+    return float(np.mean((slot % per_beat == 0) & (slot != 0)))
+
+
+def heard_role(x: np.ndarray, g: Group, hats: list[Group] = (), grid: Grid | None = None) -> str:
     """A template's role as analyze reports it (role_guess; match falls back
     on it when the library does not name the sound): new_energy_role's, but
     a "hat" whose hits land on one of `hats` (the other hat candidates: COHIT
@@ -177,7 +198,10 @@ def heard_role(x: np.ndarray, g: Group, hats: list[Group] = ()) -> str:
     median spectrum its hits add less the median that hat adds where it
     plays alone. If SNARE_MID or more of that lies from 150 to 1500 Hz,
     where a hat adds nothing, it is a snare; else it stays a hat. A "hat"
-    on no hat keeps the energy's role.
+    on no hat that adds more from 1.5 to 5 kHz than above 5 kHz is no hat:
+    a snare. Then, with the grid, a snare with under OFF_BEAT of its hits on
+    a beat other than the bar's first (on_beats) is a perc: snares and
+    claps hold the backbeat, percs play between the beats.
 
     İÇERİYE's backbeat snare (74 hits, every one on a hat) added 0.66 above
     5 kHz, so the energy called it a hat, the library named nothing (perc,
@@ -193,9 +217,26 @@ def heard_role(x: np.ndarray, g: Group, hats: list[Group] = ()) -> str:
     unchanged. The same one-shots off the hat (hats on the other 8ths) keep
     the energy's role: 20 of 30 snares agree, against 25 by the rule
     before. It undoes the hat's masking; it does not tell a snare from a perc,
-    which the energy cannot either. discover() keeps the energy guess for
+    which the energy cannot either: where it plays does. İÇERİYE's perc (19
+    hits, all on the 16th before the bar, 0.65 of what it adds from 1.5 to 5
+    kHz against 0.31 above) was a hat; it is a perc now. The same Trap Kit
+    percs two a bar between the beats (on 16ths 3, 7, 11 or 15, hat on
+    8ths, snare on 2 and 4, gains 0.3 / 0.6): 22 / 28 of 40 were called
+    snares and none a perc, now 24 / 28 percs (the rest stay hats, 15 /
+    10, and kicks); closed hats 40 / 40 hats before, 39 / 39 now, open hats
+    40 / 40 both; snares and claps on 2 and 4 keep their roles. Every
+    dev-suite template keeps its role. discover() keeps the energy guess for
     where a sound starts and for which candidates are one sound (explains,
     unlocked); only the reported role changes."""
+    role = _heard(x, g, hats)
+    if role == "snare" and grid is not None:
+        mine = [s - lag for s, lag, *_ in g.members]
+        return "perc" if on_beats(grid, mine) < OFF_BEAT else role
+    return role
+
+
+def _heard(x: np.ndarray, g: Group, hats: list[Group]) -> str:
+    """heard_role without the beat: kick, snare or hat."""
     role = new_energy_role(x, g)[0]
     if role != "hat":
         return role
@@ -209,15 +250,64 @@ def heard_role(x: np.ndarray, g: Group, hats: list[Group] = ()) -> str:
             continue  # a layer on every one of its hits has nothing of its own to read against
         if len(i) >= COHIT * len(mine) and (best is None or len(i) > best[0]):
             best = (len(i), alone)
-    if best is None:
-        return role
     a, f = _added(x, mine)
+    if not len(a):
+        return role
+    if best is None:
+        # on no hat: a "hat" that adds more from 1.5 to 5 kHz than above 5 kHz is none (every dev-suite hat
+        # 0.00-0.03 against 0.85-1.00; İÇERİYE's perc 0.65 against 0.31)
+        added = np.median(a, axis=0)
+        return "snare" if added[(f >= 1500) & (f < 5000)].sum() > added[f >= 5000].sum() else role
     h, _ = _added(x, best[1])
-    if not len(a) or not len(h):
+    if not len(h):
         return role
     r = np.maximum(np.median(a, axis=0) - np.median(h, axis=0), 0)
     total = r.sum()
     return "snare" if total > 0 and r[(f >= 150) & (f < 1500)].sum() / total >= SNARE_MID else role
+
+
+def clap_layers(x: np.ndarray, templates: list[Template], echo=()) -> dict[str, str]:
+    """Snares that are a clap layered on another snare: a template heard as
+    a snare (heard_role), not a view nor an echo (layers.explain's), whose
+    hits (COHIT of them) land on a snare with more hits that plays 3 or
+    more without it, and that adds something beyond that snare (what its
+    hits add less what the snare adds alone: CLAP_BEYOND of what they add
+    or more), under CLAP_BODY of it from 150 to 400 Hz, where a snare's
+    body is and a clap has none. {name: "clap"}.
+
+    İÇERİYE's clap (14 hits, on beat 2 in some sections) adds 0.38 beyond
+    the backbeat snare, 0.01 of it there; the snare's low-band echo (36
+    hits on it, 0.02) is an echo and stays a snare. Trap Kit one-shots
+    layered on beat 2 of every other bar over a snare on 2 and 4 (a closed
+    hat on 8ths, a kick; 40 claps and 40 snares at gains 0.3 and 0.6): 61
+    of the 80 clap layers are called claps, and 21 of the 80 snare layers
+    (snares with little body); before, none of either. A clap that is the
+    backbeat itself stays a snare: nothing measured here tells them apart
+    there (alone, a third of Trap Kit's snares hold as little body)."""
+    out = {}
+    snares = [t for t in templates if t.role == "snare" and not t.same_sound_as and t.group is not None]
+    for t in snares:
+        if t.name in echo:
+            continue
+        mine = np.array(sorted(s - lag for s, lag, *_ in t.group.members))
+        for o in sorted(snares, key=lambda o: -len(o.group.members)):
+            if o is t or len(o.group.members) <= len(t.group.members):
+                continue
+            theirs = np.array(sorted(s - lag for s, lag, *_ in o.group.members))
+            i, j = pairs(mine / SR, theirs / SR)
+            alone = np.delete(theirs, j)
+            if len(i) < COHIT * len(mine) or len(alone) < 3:
+                continue
+            a, f = _added(x, mine)
+            h, _ = _added(x, alone)
+            if not len(a) or not len(h):
+                break
+            added = np.median(a, axis=0)
+            r = np.maximum(added - np.median(h, axis=0), 0)
+            if r.sum() >= CLAP_BEYOND * added.sum() and r[(f >= 150) & (f < 400)].sum() < CLAP_BODY * r.sum():
+                out[t.name] = "clap"
+            break
+    return out
 
 
 def min_hits_for(n_samples: int, grid: Grid, bars_per_hit: float = 4) -> int:
@@ -714,7 +804,7 @@ def discover(drums: np.ndarray, grid: Grid, bands=("snare", "hat", "low"), min_h
         slot_counts = Counter(grid.step_in_bar(np.array(c.group.starts()) / SR).tolist())
         # the energy guess (main.role) above, the reported role here: beyond a hat its hits land on
         hats = [o.group for o in kept if o.role == "hat" and (o.view_of or o) is not main]
-        role = heard_role(drums, main.group, hats)
+        role = heard_role(drums, main.group, hats, grid)
         out.append(Template(names[id(c)], role, c.band, audio, used, dict(sorted(slot_counts.items())), c.group,
                             round(at / SR + c.lead, 5), names[id(main)] if c.view_of else None, c.found))
     return out

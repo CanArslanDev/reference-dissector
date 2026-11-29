@@ -210,6 +210,9 @@ def analyze(stems_dir: str | Path, work: str | Path, bpm_range=(100.0, 180.0), l
         templates = [tp for tp in templates if tp.name not in gone]
         found = explain(drums, templates)
         events = count_once(found.events, templates, drums)
+    claps = det.clap_layers(drums, templates, found.info.get("echo", {}))
+    for tp in templates:
+        tp.role = claps.get(tp.name, tp.role)
     tdir = work / "templates"
     tdir.mkdir(parents=True, exist_ok=True)
     out_templates = {}
@@ -220,6 +223,7 @@ def analyze(stems_dir: str | Path, work: str | Path, bpm_range=(100.0, 180.0), l
     alone = shots_mod.one_shots(read(stems_dir / "drums.wav", stereo=True), templates, events, skip=others,
                                 held=found.info.get("purified"))
     for tp in templates:
+        kind = tp.role if tp.role in LENGTH_MS else "snare"  # a perc or clap is read as a snare is
         np.save(tdir / f"{tp.name}.npy", tp.audio)  # what match and evaluate compare
         write(tdir / f"{tp.name}.wav", alone[tp.name][0] if tp.name in alone else tp.audio)
         out_templates[tp.name] = {"role_guess": tp.role, "band": tp.band, "template_hits": tp.hits,
@@ -227,8 +231,8 @@ def analyze(stems_dir: str | Path, work: str | Path, bpm_range=(100.0, 180.0), l
                                   "found": tp.found,
                                   "detected_hits": len(events[tp.name]),
                                   "peak_ncc_histogram_0.3_to_1.0": peak_score_histogram(drums, tp),
-                                  "describe": describe_mod.describe(band(tp.audio[:samples(LENGTH_MS[tp.role])],
-                                                                         tp.role)),
+                                  "describe": describe_mod.describe(band(tp.audio[:samples(LENGTH_MS[kind])],
+                                                                         kind)),
                                   "clean": _clean(events[tp.name]),
                                   "members": tp.group.members if tp.group else [],
                                   "one_shot": alone[tp.name][1] if tp.name in alone else None}

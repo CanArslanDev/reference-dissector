@@ -1137,6 +1137,27 @@ def test_a_backbone_snare_without_a_close_match_plays_its_own_sound(tmp_path):
     assert list(pads) == ["38"] and pads["38"]["path"] == str(own) and pads["38"]["verdict"].startswith("own sound")
 
 
+def test_a_clap_layer_plays_on_a_snare_pad(tmp_path):
+    """A clap (detect.clap_layers: a layer on the backbone snare's hits) is
+    of the snare's family: with its own sound it takes the next snare pad,
+    40, not a perc pad, and plays its hits though the snare plays them too.
+    A snare there is the backbone's sound seen again and plays nothing."""
+    hits = [2.0 * k + 0.5 for k in range(16)]
+    analysis, matches, synth = _bars(tmp_path, hits, {"found": "grid"}, {"role": "snare", "verdict": "same sample"})
+    analysis["templates"]["sound_2"] = {"detected_hits": 8, "clean": 1.0, "found": "grid"}
+    analysis["events"]["sound_2"] = [{"t": t, "t_attack": t, "gain": 0.5} for t in hits[::2]]
+    matches["sound_2"] = {**matches["sound_1"], "role": "clap", "verdict": "no close match", "same_as": None,
+                          "top": [{**matches["sound_1"]["top"][0], "path": "/lib/far.wav", "ncc": 0.6}]}
+    own = tmp_path / "sound_2.wav"
+    sf.write(own, np.random.default_rng(3).standard_normal(SR // 4) * 0.3, SR)
+    drums = make_plan(analysis, matches, synth, tmp_path, own_sounds={"sound_2": str(own)})["tracks"]["drums"]
+    assert {k: p["template"] for k, p in drums["pads"].items()} == {"38": "sound_1", "40": "sound_2"}
+    assert drums["pads"]["40"]["role"] == "snare" and sum(n["pitch"] == 40 for n in drums["notes"]) == 8
+    matches["sound_2"]["role"] = "snare"
+    drums = make_plan(analysis, matches, synth, tmp_path, own_sounds={"sound_2": str(own)})["tracks"]["drums"]
+    assert {k: p["template"] for k, p in drums["pads"].items()} == {"38": "sound_1"}
+
+
 def test_an_echo_is_no_own_sound_but_a_co_hit_is(tmp_path):
     """İÇERİYE's low-band echo of the backbeat (NCC 0.22, an echo to
     layers.explain) had every hit where the hat and snare pads already

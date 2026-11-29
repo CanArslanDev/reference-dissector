@@ -522,3 +522,70 @@ def test_steps_that_hold_two_sounds_are_split():
         if parts == 2:
             steps = sorted(sorted(set(grid.step_in_bar(np.array(p.starts()) / SR).tolist())) for p in got)
             assert steps == [[0], [4, 12]]
+
+
+def _layered_beat():
+    """5 bars at 100 BPM: kick on 1 and the 16th 10, a closed hat on 8ths,
+    a snare with a 190 Hz body on 2 and 4, a clap (noise, 900-5000 Hz) on
+    beat 2 of every other bar, a tonal perc on the 16ths 7 and 15 and a
+    shaker (2.2-6.5 kHz) on 3 and 11, never on a hat: (audio, starts per
+    sound, grid)."""
+    from refdissect.grid import Grid
+    sounds = {"kick": burst(1, 300, 30, 2000, 120, tone_hz=55.0), "hat": burst(3, 80, 6000, 16000, 15),
+              "snare": burst(8, 250, 150, 9000, 60, tone_hz=190.0), "clap": burst(7, 200, 900, 5000, 40),
+              "perc": burst(5, 150, 1500, 4000, 30, tone_hz=700.0), "shaker": burst(6, 120, 2200, 6500, 25)}
+    where = {"kick": ((0, 10), 0.8, 1), "hat": (range(0, 16, 2), 0.9, 1), "snare": ((4, 12), 0.6, 1),
+             "clap": ((4,), 0.5, 2), "perc": ((7, 15), 0.4, 1), "shaker": ((3, 11), 0.5, 1)}
+    step = 60 / 100 / 4
+    x = np.random.default_rng(9).standard_normal(int(14 * SR)).astype(np.float32) * 0.003
+    at = {k: [] for k in sounds}
+    for b in range(5):
+        for s in range(16):
+            a = int(round((0.03 + (b * 16 + s) * step) * SR))
+            for name, (steps, level, every) in where.items():
+                if s in steps and b % every == 0:
+                    x[a:a + len(sounds[name])] += level * sounds[name]
+                    at[name].append(a)
+    return x, at, Grid(100.0, 0.03, 4, 4)
+
+
+def test_a_sound_between_the_beats_is_a_perc():
+    """İÇERİYE's perc (19 hits, every one on the 16th before the bar) added
+    0.38 of its energy above 5 kHz, so the energy called it a hat, though
+    0.65 of it lies from 1.5 to 5 kHz (a hat: under 0.03); a perc a snare's
+    energy would be called a snare. Snares and claps hold the backbeat;
+    a "snare" with under a quarter of its hits on a beat (other than the
+    bar's first) is a perc, and a "hat" on no hat that adds more under 5
+    kHz than above is none. The snare, the clap layer, the hat and the kick
+    keep their roles; without the grid the beat is not read."""
+    from refdissect.detect import heard_role, new_energy_role, on_beats
+    x, at, grid = _layered_beat()
+    G = {k: Group(members=[(a, 0, 1., 1., 1.) for a in v]) for k, v in at.items()}
+    assert new_energy_role(x, G["shaker"])[0] == "hat" and new_energy_role(x, G["perc"])[0] == "snare"
+    assert on_beats(grid, at["perc"]) == 0 and on_beats(grid, at["snare"]) == 1 and on_beats(grid, at["hat"]) == 0.375
+    roles = {k: heard_role(x, g, [G["hat"]] if k != "hat" else [], grid) for k, g in G.items()}
+    assert roles == {"kick": "kick", "hat": "hat", "snare": "snare", "clap": "snare", "perc": "perc",
+                     "shaker": "perc"}
+    assert heard_role(x, G["perc"], [G["hat"]]) == "snare"
+
+
+def test_a_layer_on_the_snare_without_its_body_is_a_clap():
+    """İÇERİYE's clap layer (14 hits, every one on the backbeat snare, on
+    beat 2 in some sections) was a snare: the snare's second. Beyond the
+    snare (what its hits add less what the snare adds alone) it adds 0.38
+    of what its hits add, 0.01 of that from 150 to 400 Hz, where a snare's
+    body is. Here a noise clap on beat 2 of every other bar over a snare
+    with a 190 Hz body: a clap; the snare is none, and an echo (layers'
+    echo) or a layer with the snare's body stays a snare."""
+    from refdissect.detect import Template, clap_layers
+    x, at, grid = _layered_beat()
+    tps = [Template(k, "snare", "snare", np.zeros(1), len(at[k]), group=Group(members=[(a, 0, 1., 1., 1.)
+                                                                                    for a in at[k]]))
+           for k in ("snare", "clap")]
+    assert clap_layers(x, tps) == {"clap": "clap"}
+    assert clap_layers(x, tps, {"clap": 0.96}) == {}
+    body = burst(8, 250, 150, 9000, 60, tone_hz=190.0)
+    y = x.copy()
+    for a in at["clap"]:
+        y[a:a + len(body)] += 0.5 * body
+    assert clap_layers(y, tps) == {}

@@ -103,6 +103,7 @@ from .render import (
 
 PADS = {"kick": [36, 35, 47, 45], "snare": [38, 40, 39, 37, 41], "hat": [42, 44, 46, 49, 51],
         "perc": [43, 48, 50, 52, 53]}
+PAD_FAMILY = {"clap": "snare"}  # a role whose pads are another's (detect.clap_layers' clap: a snare's)
 # a pitched copy of a sound (detect: events with semitones) plays on a pad of its own, transposed
 PITCHED_PADS = list(range(54, 82))
 STEMS_MUTED = {"drums", "bass", "vocals"}  # replaced by ours, or not part of the beat
@@ -654,8 +655,9 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
             # it. A close match keeps it: melodic-1's kick (NCC 0.95) is an echo to layers (0.525), and left
             # out in every branch the dev suite's melodic plan lost all its kicks (F1@20 1.0 -> 0)
             continue
-        role = m["role"] if m["role"] in PADS else "perc"
-        seen = np.array(struck.get(role, []))
+        role = PAD_FAMILY.get(m["role"], m["role"])
+        role = role if role in PADS else "perc"
+        seen = np.array(struck.get(m["role"], []))  # a clap on a snare pad is not the snare seen again
         if len(seen) and all(np.min(np.abs(seen - _attack_at(e, info))) <= SAME_MS / 1000 for e in hits):
             continue  # every hit is a kick (snare) the backbone plays: that sound seen again
         shift = 0  # semitones from the pad's pitch to the template's
@@ -676,7 +678,8 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
                                "ncc": best["ncc"], "verdict": m["verdict"], "role": role}
         elif own_sounds and own_sounds.get(name):
             # its role is a guess the library did not confirm: no hat pad, which a choke group could cut
-            role = m["role"] if m["role"] in ("kick", "snare") else "perc"
+            role = PAD_FAMILY.get(m["role"], m["role"])
+            role = role if role in ("kick", "snare") else "perc"
             if used[role] >= len(PADS[role]):
                 leave_out(name, info, m, "pads full")
                 continue
