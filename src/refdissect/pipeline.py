@@ -1,6 +1,7 @@
 """The steps in order, each writing what it found to a work folder:
 
-    analyze(stems)   -> analysis.json, bass808.json, templates/ (grid, tuning, drums, 808, sections),
+    analyze(stems)   -> analysis.json, bass808.json, templates/ (grid, tuning, drums, 808, sections;
+                        <name>.npy what match compares, <name>.wav the sound alone),
                         loops/ (a cycle of each loop-like layer of the drums)
     melodic()        -> melodic.json, basicpitch/             (notes per tonal stem, chords)
     match(library)   -> matches.json                          (library sound per template, verdicts)
@@ -24,6 +25,7 @@ from . import bass808
 from . import describe as describe_mod
 from . import detect as det
 from . import loops as loops_mod
+from . import shots as shots_mod
 from .audio import PRE, SR, band, loud_db, read, samples, shift, transpose, write
 from .audio import fit as fit_to
 from .beats import track_stems
@@ -211,9 +213,15 @@ def analyze(stems_dir: str | Path, work: str | Path, bpm_range=(100.0, 180.0), l
     tdir = work / "templates"
     tdir.mkdir(parents=True, exist_ok=True)
     out_templates = {}
+    # each sound alone, in the stem's channels (shots.one_shots): what a pad plays; an echo or a view of
+    # another template, or one merged into another, keeps its template (its hits are the other's)
+    others = set(found.info.get("echo", {})) | set(found.info.get("merged", {})) \
+        | {tp.name for tp in templates if tp.same_sound_as}
+    alone = shots_mod.one_shots(read(stems_dir / "drums.wav", stereo=True), templates, events, skip=others,
+                                held=found.info.get("purified"))
     for tp in templates:
-        np.save(tdir / f"{tp.name}.npy", tp.audio)
-        write(tdir / f"{tp.name}.wav", tp.audio)
+        np.save(tdir / f"{tp.name}.npy", tp.audio)  # what match and evaluate compare
+        write(tdir / f"{tp.name}.wav", alone[tp.name][0] if tp.name in alone else tp.audio)
         out_templates[tp.name] = {"role_guess": tp.role, "band": tp.band, "template_hits": tp.hits,
                                   "slots": tp.slots, "attack_s": tp.attack_s, "same_sound_as": tp.same_sound_as,
                                   "found": tp.found,
@@ -222,7 +230,8 @@ def analyze(stems_dir: str | Path, work: str | Path, bpm_range=(100.0, 180.0), l
                                   "describe": describe_mod.describe(band(tp.audio[:samples(LENGTH_MS[tp.role])],
                                                                          tp.role)),
                                   "clean": _clean(events[tp.name]),
-                                  "members": tp.group.members if tp.group else []}
+                                  "members": tp.group.members if tp.group else [],
+                                  "one_shot": alone[tp.name][1] if tp.name in alone else None}
         layered = sum(e.get("source") == "layer" for e in events[tp.name])
         pitched = sum(bool(e.get("semitones")) for e in events[tp.name])
         if tp.same_sound_as:
@@ -852,7 +861,7 @@ def plan(work: str | Path, stems_dir: str | Path | None = None, log=print, choke
     (live.choked_hats). align_bar1: moved onto Live's bars where the grid's
     first bar line lies more than live.ALIGN_MS from 0 s (off by default:
     live.onto_live_bars). own_sounds: a sound the library has nothing close
-    to plays its own template (templates/<name>.wav) instead of being left
+    to plays its own one-shot (templates/<name>.wav) instead of being left
     out (off by default); one left out is logged, with its hits (the plan's
     drums.left_out). lang: the language the plan's tracks are named in when
     built (live.TRACK_NAMES; kept as the plan's "lang" where it is not

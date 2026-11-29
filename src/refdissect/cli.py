@@ -173,8 +173,9 @@ def _plan_options(s) -> None:
                         "comes before 0 s; notes, the stems' clips, locators and the end alike (live.onto_live_bars; "
                         "off by default: docs/01)")
     s.add_argument("--own-sounds", action="store_true",
-                   help="a sound nothing in the library matches closely plays its own template (the median of its "
-                        "hits in the drum stem, templates/<name>.wav) instead of being left out (off by default)")
+                   help="a sound nothing in the library matches closely plays its own one-shot (the sound alone, "
+                        "read from its hits in the drum stem: templates/<name>.wav) instead of being left out (off "
+                        "by default)")
     _lang_option(s, "the language the plan's tracks are named in when built (en: 808 (synth), Drums (library), "
                     "REF other, ...; tr: 808, Davul, Referans Diğer, ...); kept in plan.json for blueprint and "
                     "live-build (default en)")

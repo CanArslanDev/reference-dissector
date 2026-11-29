@@ -577,7 +577,8 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
 
     own_sounds (off by default; plan --own-sounds): {template: its own audio
     file}. A sound nothing in the library matches closely is then played
-    from its template, the median of its hits in the drum stem, instead of
+    from its one-shot, the sound alone read from its hits in the drum stem
+    (shots.one_shots: what plays with it taken out), instead of
     being left out, and a kick or snare of the backbone without a close
     match plays its template instead of that match. İÇERİYE: the snare (74
     hits on the backbeat, NCC 0.72) and a perc (18 hits, 0.49) had no close
