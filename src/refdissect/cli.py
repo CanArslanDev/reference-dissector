@@ -36,6 +36,8 @@
     refdissect melody-check work/song --stem piano --audio layers/piano.wav --notes piano.mid --bars 13-20
                                          (one layer of the stem, from another separation of the same file)
     refdissect space stems/other.wav --spans 40-56 100-116           (width, and the band-pass between spans)
+    refdissect timbre work/song --stem other --candidates a.wav b.wav
+                                         (the stem's sound from the mix where it plays alone; renders ranked)
     refdissect mix-gains stems/ --targets targets.json               (fader moves without re-recording)
     refdissect candidates work/song --out sketches --n 6 --seed 1 --section A
                                          (8-bar beats drawn from the plan's statistics, rendered, in one round)
@@ -388,6 +390,28 @@ def _space(a):
     print(json.dumps(out, indent=1))
 
 
+def _timbre(a):
+    from .timbre import rank, reference
+    ref = reference(a.work, a.stem, _bars(a.bars) if a.bars else None)
+    p = ref["profile"]
+    print(f"{a.stem}: read from the {ref['read_from']}, bars {ref['bars'][0]}-{ref['bars'][1]}: centroid "
+          f"{p['centroid_hz']} Hz, roll-off {p['rolloff85_hz']} Hz, side/mid {p['side_mid_db']:+.1f} dB "
+          f"(r {p['lr_r']}), contrast {p['dynamics_db']} dB")
+    if ref.get("warning"):
+        print(f"  warning: {ref['warning']}")
+    ref["candidates"] = rank(ref, a.candidates or [])
+    if not a.candidates:
+        print("  no --candidates: render the reference's notes with each candidate sound and pass the files")
+    for i, c in enumerate(ref["candidates"], 1):
+        print(f"  {i}. {Path(c['file']).name}: distance {c['distance']} (tone {c['tone_rms_db']} dB, "
+              f"width {c['width_gap_db']:+.1f}, contrast {c['dynamics_gap_db']:+.1f})")
+        for line in c["advice"]:
+            print(f"       {line}")
+    out = Path(a.out) if a.out else Path(a.work) / f"timbre_{a.stem}.json"
+    out.write_text(json.dumps(ref, indent=1, ensure_ascii=False), encoding="utf-8")
+    print(f"-> {out}")
+
+
 def _gains(a):
     from .mixsim import gains_to_targets
     from .symmetric import load_stems
@@ -603,6 +627,15 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("audio", help="a stereo stem")
     s.add_argument("--spans", nargs="*", help="seconds a-b (two of them: the band-pass from the first to the second)")
     s.set_defaults(run=_space)
+
+    s = sub.add_parser("timbre", help="a melodic stem's sound where it plays alone (from the mix), and candidate "
+                                      "renders ranked against it")
+    s.add_argument("work", help="analyze()'s work folder")
+    s.add_argument("--stem", default="other")
+    s.add_argument("--bars", default=None, help="a-b: read these bars instead of the longest solo run")
+    s.add_argument("--candidates", nargs="*", help="renders of the reference's notes, one per candidate sound")
+    s.add_argument("--out", default=None, help="default: WORK/timbre_<stem>.json")
+    s.set_defaults(run=_timbre)
 
     s = sub.add_parser("mix-gains", help="the gain per recorded stem that reaches a target level")
     s.add_argument("stems", help="folder of recorded (post-fader) stems")
