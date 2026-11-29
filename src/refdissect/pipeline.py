@@ -861,7 +861,13 @@ def melodic(work: str | Path, stems_dir: str | Path | None = None, min_hz: float
             log(f"  {s:7s} one loop of {loop['period_bars']} bars through the song (note similarity "
                 f"{loop['similarity']}): {reps} repeats voted, {sum(len(p) for p in loop['pattern'])} notes kept; "
                 f"{len(loop['filled'])} bars filled, {len(loop['kept'])} kept as played "
-                f"({_bar_runs(loop['kept']) or 'none'}): {len(loop['notes'])} notes for plan")
+                f"({_bar_runs(loop['kept']) or 'none'}), "
+                f"{len(loop['off_phase'])} placed off their bar number"
+                + (f" ({_bar_runs(loop['off_phase'])})" if loop["off_phase"] else "")
+                + f", a line over it kept in {len(loop['lead'])} bars"
+                + (f" ({_bar_runs([int(b) for b in loop['lead']])}: {sum(loop['lead'].values())} notes)"
+                   if loop["lead"] else "")
+                + f": {len(loop['notes'])} notes for plan")
         elif loop:
             log(f"  {s:7s} not one loop through the song (note similarity {loop['similarity']}"
                 + (f"; period {loop['period_bars']} bars, but no bar matches it" if loop["period_bars"] else "")

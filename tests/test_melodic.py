@@ -401,26 +401,33 @@ LOOP_P = ((0.0, 60), (0.0, 64), (0.5, 67), (1.0, 72), (1.5, 67))  # bars 1, 3, 5
 LOOP_Q = ((0.0, 57), (0.0, 60), (0.5, 64), (1.0, 69), (1.25, 64))  # bars 2, 4, 6, ...
 VARIATION = ((0.0, 62), (0.0, 65), (0.5, 69), (1.0, 74))
 DRUM_BARS = range(3, 13)  # 0-based: the drums play in 10 of the 16 bars
+LEAD = ((0.375, 74), (0.875, 77), (1.375, 81), (1.875, 79))  # a line over the loop, off its notes
 
 
-def loop_song(bars=16, variation=None, noise=False, seed=0):
+def loop_song(bars=16, variation=None, noise=False, seed=0, shift_from=None, lead=(), lead_gain=0.3):
     """İÇERİYE's piano in small: a 2-bar loop all song (LOOP_P, LOOP_Q), the
     drums (noise, in their own stem) in DRUM_BARS, where the transcription
     hears only the first two notes of each bar (masked); `variation`, a bar
     (0-based) that plays VARIATION instead, heard in full. With noise, every
     bar's notes up to 12 ms off and one wrong note a bar on a random 16th.
-    Returns (analysis, the worker's notes, other.wav, drums.wav)."""
+    From bar shift_from (0-based) on, the loop starts again (that bar plays
+    LOOP_P whatever its number). In the bars of `lead`, LEAD plays over the
+    loop, heard in full. Returns (analysis, the worker's notes, other.wav, drums.wav)."""
     rng = np.random.default_rng(seed)
-    played, heard = [], []
+    played, heard, line = [], [], []
     for b in range(bars):
-        figure = VARIATION if b == variation else (LOOP_P if b % 2 == 0 else LOOP_Q)
+        k = b - shift_from if shift_from is not None and b >= shift_from else b
+        figure = VARIATION if b == variation else (LOOP_P if k % 2 == 0 else LOOP_Q)
+        if b in lead:
+            line += [(2.0 * b + o, p) for o, p in LEAD]
+            heard += [(2.0 * b + o, p) for o, p in LEAD]
         played += [(2.0 * b + o, p) for o, p in figure]
         for i, (o, p) in enumerate(figure):
             if i < 2 or b not in DRUM_BARS or b == variation:
                 heard.append((2.0 * b + o + (rng.uniform(-0.012, 0.012) if noise else 0.0), p))
         if noise:
             heard.append((2.0 * b + 0.125 * int(rng.integers(16)), int(rng.integers(48, 85))))
-    x = render([(t, p, 0.3) for t, p in played], 2.0 * bars)
+    x = render([(t, p, 0.3) for t, p in played] + [(t, p, lead_gain) for t, p in line], 2.0 * bars)
     drums = np.zeros_like(x)
     for b in DRUM_BARS:
         drums[int(2.0 * b * SR):int(2.0 * (b + 1) * SR)] = 0.3 * rng.standard_normal(2 * SR)
@@ -463,7 +470,7 @@ def test_a_loop_masked_by_the_drums_is_played_whole():
     assert len(out["stems"]["other"]["notes"]) == len(raw)  # melodic.json keeps the transcription
     blind, _ = M.consensus([{"t": n["start_s"], "end": n["end_s"], "pitch": n["midi"], "amplitude": 0.5,
                              "onset": 0.8, "bend": []} for n in raw], Grid(120.0, 0.0), x)
-    assert len(_by_bar(blind)[0]) == 2  # no masker: every bar votes, the drums' bars outvote
+    assert len(_by_bar(blind)[5]) == 2  # no masker: every bar votes, the drums' bars outvote
 
 
 def test_the_loop_leaves_out_a_bars_own_transcription_errors():
@@ -482,6 +489,35 @@ def test_a_variation_bar_keeps_its_own_notes():
     assert loop["kept"] == [10] and loop["match"]["10"] < 0.85 <= min(v for b, v in loop["match"].items() if b != "10")
     by_bar = _by_bar(loop["notes"])
     assert by_bar[9] == _figure(VARIATION) and by_bar[11] == _figure(LOOP_Q)
+
+
+def test_a_section_that_comes_back_on_the_loops_second_bar():
+    """18 bars; from bar 10 the loop starts again (bar 10 plays LOOP_P), so
+    every bar from it plays the other figure than its number says; under the
+    drums each is heard thinned. Each bar is placed by its sound and gets
+    its own figure; by bar number the shifted bars got the other one's, and
+    the unmasked bars at the end voted for the wrong figure."""
+    loop = _loop(*loop_song(bars=18, shift_from=9))["stems"]["other"]["loop"]
+    assert loop["period_bars"] == 2 and loop["off_phase"] == list(range(10, 19)) and loop["kept"] == []
+    assert loop["repeats"] == [[1, 3, 14, 16, 18], [2, 15, 17]]
+    by_bar = _by_bar(loop["notes"])
+    assert all(by_bar[b] == _figure(LOOP_P if (b if b < 9 else b - 9) % 2 == 0 else LOOP_Q) for b in range(18))
+
+
+def test_a_lead_over_the_loop_stays():
+    """A four-note line over the loop in bars 5-8 (under the drums) is kept
+    in those bars with the loop's notes; the per-bar errors (one wrong note
+    a bar, not in the audio) still go. As loud as the loop, the line takes
+    those bars under the chroma check (0.81-0.84): they keep all they were
+    heard with, the line too, but not the loop's notes the drums hid."""
+    loop = _loop(*loop_song(lead=range(4, 8), lead_gain=0.15, noise=True))["stems"]["other"]["loop"]
+    assert loop["filled"] == list(range(1, 17)) and loop["lead"] == {str(b): 4 for b in range(5, 9)}
+    by_bar = _by_bar(loop["notes"])
+    for b in range(16):
+        figure = _figure(LOOP_P if b % 2 == 0 else LOOP_Q)
+        assert by_bar[b] == (figure | _figure(LEAD) if 4 <= b < 8 else figure)
+    loud = _loop(*loop_song(lead=range(4, 8), noise=True))["stems"]["other"]["loop"]
+    assert loud["kept"] == [5, 6, 7, 8] and all(_figure(LEAD) <= _by_bar(loud["notes"])[b] for b in range(4, 8))
 
 
 def test_a_melody_that_does_not_repeat_is_left_as_heard(tmp_path):
