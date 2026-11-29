@@ -213,6 +213,17 @@ def test_solo_bars_without_a_mix_are_read_from_every_stem_added_up(tmp_path):
     assert ref["profile"]["level_db"] == pytest.approx(timbre.profile(x[int(2.4 * SR):], SR)["level_db"], abs=0.2)
 
 
+def test_a_mono_stem_is_added_to_both_channels(tmp_path):
+    """A mono stem added to the left channel alone reads as width that is not there."""
+    work = _work(tmp_path, np.concatenate([_piano_like(2.4)] * 3))  # L == R
+    (tmp_path / "song.wav").unlink()
+    mono = np.concatenate([_piano_like(2.4)] * 3)[:, 0] * 0.5
+    sf.write(tmp_path / "stems" / "bass.wav", mono, SR)
+    ref = timbre.reference(work, "other")
+    assert ref["read_from"] == "stems summed"
+    assert ref["profile"]["side_mid_db"] == timbre.WIDTH_FLOOR_DB and ref["profile"]["lr_r"] == pytest.approx(1.0)
+
+
 def test_note_names_follow_live():
     """Live names MIDI 60 C3; librosa's scientific names called it C4, and a name
     read without its convention put İÇERİYE's notes an octave off."""

@@ -226,7 +226,7 @@ def _stem_sum(stems: Path) -> tuple[np.ndarray, int, list[str]]:
         raise ValueError(f"no stems in {stems}")
     out = np.zeros((max(len(x) for _, x, _ in parts), max(x.shape[1] for _, x, _ in parts)))
     for _, x, _ in parts:
-        out[:len(x), :x.shape[1]] += x
+        out[:len(x)] += x if x.shape[1] == out.shape[1] else x[:, :1]  # a mono stem goes to both channels
     return out, parts[0][2], [p[0] for p in parts]
 
 
