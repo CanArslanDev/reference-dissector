@@ -206,7 +206,9 @@ def check(work: str | Path, stem: str, bars: tuple[int, int], out_dir: str | Pat
           target_lufs: float = -14.0, audio: str | Path | None = None) -> dict:
     """The melody check of bars `bars` (from 1, both included) of a stem of a
     work folder (analysis.json, melodic.json and the stems analysis.json
-    names). Without notes_file the notes are melodic.json's; with it, the
+    names). Without notes_file the notes are melodic.json's (the
+    transcription's "notes"; a stem's "loop" notes, which plan plays, are
+    checked with the plan's MIDI as notes_file); with it, the
     corrected file's (beats from the first bar), compared with the reading.
     `audio` is a file to check against instead of the stem, on the song's
     clock: one layer of the stem, cut by another separation of the same

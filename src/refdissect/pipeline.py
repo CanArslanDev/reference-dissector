@@ -870,7 +870,8 @@ def melodic(work: str | Path, stems_dir: str | Path | None = None, min_hz: float
                 + f": {len(loop['notes'])} notes for plan")
         elif loop:
             log(f"  {s:7s} not one loop through the song (note similarity {loop['similarity']}"
-                + (f"; period {loop['period_bars']} bars, but no bar matches it" if loop["period_bars"] else "")
+                + (f"; period {loop['period_bars']} bars" if loop["period_bars"] else "")
+                + (f"; {loop['why_none']}" if loop.get("why_none") else "")
                 + "): plan plays the notes as transcribed")
     if "chords" in out:
         log(f"  chords: {len(out['chords']['segments'])} segments")
@@ -948,7 +949,8 @@ def plan(work: str | Path, stems_dir: str | Path | None = None, log=print, choke
         if t.get("layer") == "sustained":
             moved = (p["tracks"]["melodic"].get(t["stem"]) or {}).get("to_sustained", 0)
             log(f"  {t['stem']}: a held layer in bars {', '.join(f'{a}-{b}' for a, b in t['bars'])} on a track of "
-                f"its own ({t['hint']}); {moved} of the stem's transcribed notes were it again, left to it")
+                f"its own ({t['hint']}); {moved} of the stem's notes (its loop's, where it plays one) were it "
+                f"again, left to it")
     # İÇERİYE: "262 drum notes on 1 pads", and nothing said of the snare (74 hits) and perc (18) left out
     left = p["tracks"]["drums"].get("left_out") or []
     far = [x for x in left if x.get("reason", "no close match") == "no close match"]

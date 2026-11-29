@@ -250,7 +250,9 @@ def _melodic(path: Path) -> dict:
     cents/100 (Basic Pitch's semitone on the stem moved onto A440, and the
     stem's tuning), restored ones flagged; the chord segments when it has
     them. {} without the file: the step did not run, so there is nothing to
-    score (not nothing heard)."""
+    score (not nothing heard). The notes are the transcription's ("notes"),
+    what the pipeline heard; a stem's "loop" (melodic.consensus) is what plan
+    plays, and is scored there, with the plan."""
     if not path.is_file():
         return {}
     m = _load(path)

@@ -458,8 +458,9 @@ def _loop(analysis, raw, x, drums):
 def test_a_loop_masked_by_the_drums_is_played_whole():
     """The drums hide three of each bar's five notes in 10 of 16 bars; the
     bars without them vote, and every bar gets the loop's five. Voted over
-    all bars, the masked notes (heard in 6 of 16) were lost; per section
-    (melodic.vote) nothing is put back where no repeat heard them."""
+    all bars, the masked notes (heard in 6 of 16) were lost: without a drum
+    stem nothing is filled; per section (melodic.vote) nothing is put back
+    where no repeat heard them."""
     analysis, raw, x, drums = loop_song()
     out = _loop(analysis, raw, x, drums)
     loop = out["stems"]["other"]["loop"]
@@ -468,9 +469,9 @@ def test_a_loop_masked_by_the_drums_is_played_whole():
     by_bar = _by_bar(loop["notes"])
     assert all(by_bar[b] == _figure(LOOP_P if b % 2 == 0 else LOOP_Q) for b in range(16))
     assert len(out["stems"]["other"]["notes"]) == len(raw)  # melodic.json keeps the transcription
-    blind, _ = M.consensus([{"t": n["start_s"], "end": n["end_s"], "pitch": n["midi"], "amplitude": 0.5,
+    blind, why = M.consensus([{"t": n["start_s"], "end": n["end_s"], "pitch": n["midi"], "amplitude": 0.5,
                              "onset": 0.8, "bend": []} for n in raw], Grid(120.0, 0.0), x)
-    assert len(_by_bar(blind)[5]) == 2  # no masker: every bar votes, the drums' bars outvote
+    assert blind is None and why["why_none"] == "no drum stem to tell the unmasked bars by"  # all would vote
 
 
 def test_the_loop_leaves_out_a_bars_own_transcription_errors():
@@ -518,6 +519,74 @@ def test_a_lead_over_the_loop_stays():
         assert by_bar[b] == (figure | _figure(LEAD) if 4 <= b < 8 else figure)
     loud = _loop(*loop_song(lead=range(4, 8), noise=True))["stems"]["other"]["loop"]
     assert loud["kept"] == [5, 6, 7, 8] and all(_figure(LEAD) <= _by_bar(loud["notes"])[b] for b in range(4, 8))
+
+
+def figure_song(figures, drum_bars=(), seed=0):
+    """A song of these figures, one a bar (2 s at 120 BPM); in drum_bars the
+    drums (noise, own stem) hide all but each figure's first two notes.
+    Returns the stem's "loop" (melodic.build)."""
+    rng = np.random.default_rng(seed)
+    played = [(2.0 * b + o, p) for b, f in enumerate(figures) for o, p in f]
+    heard = [(2.0 * b + o, p) for b, f in enumerate(figures) for i, (o, p) in enumerate(f)
+             if i < 2 or b not in drum_bars]
+    x = render([(t, p, 0.3) for t, p in played], 2.0 * len(figures))
+    drums = np.zeros_like(x)
+    for b in drum_bars:
+        drums[int(2.0 * b * SR):int(2.0 * (b + 1) * SR)] = 0.3 * rng.standard_normal(2 * SR)
+    raw = [{"start_s": t, "end_s": t + 0.3, "midi": p, "amplitude": 0.5, "onset": 0.8, "bend": []}
+           for t, p in sorted(heard)]
+    analysis = {"grid": {"bpm": 120.0, "phase": 0.0, "beats_per_bar": 4, "beat_unit": 4}, "sections": [],
+                "notes_808": [], "source": {"duration_s": 2.0 * len(figures)}, "tuning": {"consensus": 0.0}}
+    return _loop(analysis, raw, x, drums)["stems"]["other"]["loop"]
+
+
+def _moved(figure, semitones):
+    return tuple((o, p + semitones) for o, p in figure)
+
+
+def test_a_figure_over_chords_that_change_every_8_bars_is_not_a_2_bar_loop():
+    """The 2-bar figure, a major third lower in bars 9-16 and 25-32, drums in
+    the second half of every 8 bars (or none). Read as a 2-bar loop, the
+    figure's notes in half the repeats each, both chords went into every
+    filled bar: 24 of 32 bars wrong (16 without drums). Its period is 16
+    bars now, with too few repeats to vote: nothing is filled."""
+    figures = [_moved(LOOP_P if b % 2 == 0 else LOOP_Q, 0 if (b // 8) % 2 == 0 else -4) for b in range(32)]
+    for drums in ([b for b in range(32) if b % 8 >= 4], []):
+        loop = figure_song(figures, drums)
+        assert loop["period_bars"] == 16 and loop["notes"] == []
+
+
+def test_stabs_under_a_melody_that_never_repeats_are_not_a_loop():
+    """Am stabs on beats 1 and 3 under a melody in A minor that never repeats,
+    drums in half the bars: the stabs repeat every bar (period 1), but only
+    a bar or two sound like each other; voted over 2 repeats, bar 17 got 6
+    wrong notes. Too few bars play one loop: left as transcribed."""
+    rng = np.random.default_rng(5)
+    scale = [57, 59, 60, 62, 64, 65, 67, 69, 71, 72]
+    stabs = ((0.0, 57), (0.0, 60), (0.0, 64), (1.0, 57), (1.0, 60), (1.0, 64))
+    figures = [stabs + tuple(sorted((0.25 * k + 0.125, int(rng.choice(scale)))
+                                    for k in rng.choice(8, 4, replace=False))) for _ in range(32)]
+    loop = figure_song(figures, [b for b in range(32) if b % 8 >= 4])
+    assert loop["notes"] == [] and "why_none" in loop
+
+
+def test_drums_in_every_bar_leave_the_loop_as_transcribed():
+    """The loop under drums in all 16 bars: no bar is unmasked, and voted
+    over masked ones the pattern kept only the two notes each bar let
+    through (İÇERİYE so: 563 notes for 786). Nothing is filled."""
+    loop = figure_song([LOOP_P if b % 2 == 0 else LOOP_Q for b in range(16)], range(16))
+    assert loop["notes"] == [] and loop["filled"] == []
+
+
+def test_a_kept_bar_keeps_the_notes_melodic_json_has():
+    """A bar the loop does not fill keeps the stem's notes as melodic.json
+    has them (voted per section, notes put back), not the raw transcription."""
+    analysis, raw, x, drums = loop_song(variation=9)
+    g = Grid(120.0, 0.0)
+    kept, _ = M.stem_notes(raw, x, g)
+    kept.append({**kept[-1], "t": 19.5, "end": 19.8, "pitch": 90, "voted": "restored"})  # put back in bar 10
+    loop = M.stem_loop(raw, x, g, masker=drums, kept=kept)
+    assert loop["kept"] == [10] and (12, 90) in _by_bar(loop["notes"])[9]
 
 
 def test_a_melody_that_does_not_repeat_is_left_as_heard(tmp_path):

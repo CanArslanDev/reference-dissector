@@ -399,7 +399,7 @@ def _cos(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def song_period(by_bar: dict[int, list[dict]], grid: Grid, n_bars: int, chroma: np.ndarray | None = None,
-                periods=(1, 2, 4, 8), min_similarity: float = 0.35, margin: float = 0.05,
+                periods=(1, 2, 4, 8, 16), min_similarity: float = 0.35, margin: float = 0.05,
                 chroma_margin: float = 0.02) -> tuple[int | None, float]:
     """The period (bars) the stem's notes repeat with across the whole song:
     the mean note_similarity of bar b and b + period over the bars where
@@ -411,9 +411,11 @@ def song_period(by_bar: dict[int, list[dict]], grid: Grid, n_bars: int, chroma: 
     (a note on one 16th of every bar) repeats every bar in its notes and
     every two in its sound, and a pad heard in some bars (as notes) puts
     the notes' best period at 1 bar (0.93, 2 bars 0.83).
-    İÇERİYE: other 0.06 / 0.47 / 0.40 / 0.37 for 1 / 2 / 4 / 8 bars (its
-    piano loop is 2 bars, half its bars thinned by the drums), vocals
-    0.06 / 0.04 / 0.04; chroma at 1 / 2 / 4 bars 0.61 / 0.93 / 0.92."""
+    İÇERİYE: other 0.06 / 0.47 / 0.40 / 0.37 / 0.42 for 1 / 2 / 4 / 8 / 16
+    bars (its piano loop is 2 bars, half its bars thinned by the drums),
+    vocals 0.06 / 0.04 / 0.04; chroma 0.61 / 0.929 / 0.92 / 0.91 / 0.930
+    (2 bars is within chroma_margin of 16). A 2-bar figure whose chord
+    moves every 8 bars: chroma at 2 bars well under 16's, and 16 is taken."""
     scored = []
     for p in periods:
         sims = [note_similarity(by_bar.get(b, []), by_bar.get(b + p, []), b, b + p, grid)
@@ -435,8 +437,14 @@ def song_period(by_bar: dict[int, list[dict]], grid: Grid, n_bars: int, chroma: 
 
 def _pattern(by_bar: dict[int, list[dict]], grid: Grid, bars: list[int]) -> list[dict]:
     """A loop position's notes voted over its repeats (bars): a note is its
-    pitch on a 16th of the bar, kept when it is in at least half of them,
-    at the median place (micro-timing kept), length, amplitude and onset."""
+    pitch on a 16th of the bar, kept when it is in more than half of them,
+    at the median place (micro-timing kept), length, amplitude and onset.
+    In exactly half it is kept too, unless the other half plays another
+    note on that 16th instead (one heard in at least half of them and in
+    none of these): the bars then hold two versions, a figure over two
+    chords, and keeping both put the two chords into every bar. İÇERİYE's
+    two notes in 6 of 12 repeats (the hand-made consensus kept both) have
+    no such note."""
     spb = grid.steps_per_bar
     found: dict[tuple[int, int], dict[int, dict]] = {}
     for b in bars:
@@ -444,9 +452,14 @@ def _pattern(by_bar: dict[int, list[dict]], grid: Grid, bars: list[int]) -> list
             o = _offset(n, grid, b)
             key = (min(spb - 1, max(0, int(round(o / grid.step)))), n["pitch"])
             found.setdefault(key, {}).setdefault(b, n)  # one per bar: a roll on one 16th counts once
+
+    def two_versions(step: int, heard: dict) -> bool:
+        rest = set(bars) - set(heard)
+        return any(s == step and not set(h) & set(heard) and 2 * len(set(h) & rest) >= len(rest)
+                   for (s, _), h in found.items())
     out = []
     for (step, pitch), heard in sorted(found.items()):
-        if 2 * len(heard) < len(bars):
+        if 2 * len(heard) < len(bars) or (2 * len(heard) == len(bars) and two_versions(step, heard)):
             continue
         ns = list(heard.values())
         out.append({"step": step, "pitch": pitch, "heard": len(heard), "of": len(bars),
@@ -463,32 +476,39 @@ SILENT_DB = -90.0  # a bar this quiet (RMS) plays nothing
 OVERTONES = (12, 19, 24, 28, 31, 34, 36)
 
 
-def _lead(notes: list[dict], pattern: list[dict], grid: Grid, bar: int, classes: set[int], level=None,
-          gate_db: float = 12.0, min_notes: int = 2) -> list[dict]:
+def _unexplained(notes: list[dict], pattern: list[dict], grid: Grid, bar: int) -> list[dict]:
+    """A bar's transcribed notes its loop pattern does not hold: no pattern
+    note of the same pitch within a 16th."""
+    def held(n):
+        s = round(_offset(n, grid, bar) / grid.step)
+        return any(p["pitch"] == n["pitch"] and abs(p["step"] - s) <= 1 for p in pattern)
+    return [n for n in notes if not held(n)]
+
+
+def _lead(unexplained: list[dict], notes: list[dict], pattern: list[dict], grid: Grid, bar: int, classes: set[int],
+          level=None, gate_db: float = 12.0, min_notes: int = 2) -> list[dict]:
     """A filled bar's transcribed notes that are a line over the loop (a
-    lead), kept with it: not the loop's (no pattern note of the same pitch
-    within a 16th), and either above the loop's highest pitch at that place
-    or on a pitch class the loop never plays (classes), and neither an
-    overtone (OVERTONES) nor a semitone neighbour of a loop note sounding at
-    its start (on a synthetic loop, a B a semitone under the loop's C read
-    6 dB over the bar's quiet notes in the C's CQT leak); with `level` (level_meter of the
+    lead), kept with it: of those the loop does not hold (unexplained),
+    either above the loop's highest pitch at that place or on a pitch class
+    the loop never plays (classes), and neither an overtone (OVERTONES) nor
+    a semitone neighbour of a loop note sounding at its start (on a
+    synthetic loop, a B a semitone under the loop's C read 6 dB over the
+    bar's quiet notes in the C's CQT leak); with `level` (level_meter of the
     stem), heard in the stem (at most gate_db under the median of the bar's
     notes, as vote's check); min_notes of them or more in the bar, as a
     line has (a lone one is the transcription's error, which the loop is
-    there to leave out). İÇERİYE: 183 of the 690 notes Basic Pitch read in the 58
-    filled bars are not the loop's, 181 of them on its pitch classes and
-    -7 to +6 dB of the bar's other notes (10th-90th percentile), so level
-    tells nothing; 11 lie above its top (MIDI 78), 10 of them overtones
-    (G#5); the 2 left (G5 in bar 41, A#4 in bar 40) are each alone in their
-    bar, and none is kept. A lead inside the loop's range and key is not
-    told apart from the transcription's errors, and is left out."""
+    there to leave out). İÇERİYE: 183 of the 690 notes Basic Pitch read in
+    the 58 filled bars are not the loop's, 181 of them on its pitch classes
+    and -7 to +6 dB of the bar's other notes (10th-90th percentile), so
+    level tells nothing; 11 lie above its top (MIDI 78), 10 of them
+    overtones (G#5); the 2 left (G5 in bar 41, A#4 in bar 40) are each
+    alone in their bar, and none is kept. A lead inside the loop's range
+    and key is not told apart from the transcription's errors, and is left
+    out."""
     top = max((p["pitch"] for p in pattern), default=0)
     out = []
-    for n in notes:
+    for n in unexplained:
         o = _offset(n, grid, bar)
-        s = int(round(o / grid.step))
-        if any(p["pitch"] == n["pitch"] and abs(p["step"] - s) <= 1 for p in pattern):
-            continue
         sounding = [p["pitch"] for p in pattern if p["offset"] - grid.step / 2 <= o <= p["offset"] + p["length"]]
         if any(n["pitch"] - q in OVERTONES or abs(n["pitch"] - q) == 1 for q in sounding):
             continue  # an overtone of a loop note, or its semitone neighbour (a slip, or its CQT bin's leak)
@@ -502,7 +522,8 @@ def _lead(notes: list[dict], pattern: list[dict], grid: Grid, bar: int, classes:
 
 def consensus(notes: list[dict], grid: Grid, x: np.ndarray, masker: np.ndarray | None = None,
               clean_db: float = 10.0, min_reps: int = 3, min_match: float = 0.85,
-              gate_db: float = 12.0, phase_margin: float = 0.05, level_of=None) -> tuple[list[dict] | None, dict]:
+              gate_db: float = 12.0, phase_margin: float = 0.05, level_of=None, min_share: float = 0.5,
+              keep: list[dict] | None = None) -> tuple[list[dict] | None, dict]:
     """A stem that plays one loop all song, as that loop: its period over the
     whole song (song_period), each loop position's notes voted over its
     repeats (_pattern), and every bar that plays the loop given those notes;
@@ -511,16 +532,33 @@ def consensus(notes: list[dict], grid: Grid, x: np.ndarray, masker: np.ndarray |
     vocal, a melody that does not repeat; or where no bar plays the loop)
     and what was done.
 
-    The repeats that vote are the bars where the stem is least masked: with
-    `masker` (the drum stem), the bars whose drum level less the stem's is
-    clean_db or more under that difference's median over the bars that
-    play; where a loop position has fewer than min_reps of those, all its
-    bars that play vote. İÇERİYE: the drums sit -4 to +4 dB of the piano in
-    38 bars and 14 to 56 dB under it in the other 22; Basic Pitch read 6-10
-    piano notes a bar under the drums and 17-31 without them. Voted over
-    those 22 (12 and 9 repeats left after the chroma check), the pattern
-    holds 29 of the 30 notes of a consensus made by hand over 17 of them,
-    none other (the one missing in 5 of 12).
+    The repeats that vote are the bars where the stem is unmasked: their
+    drum level less the stem's (`masker`, the drum stem) clean_db or more
+    under that of the most masked bar, or 2 x clean_db under the stem. A
+    loop position votes only with min_reps such bars that play the loop
+    (chroma, below); one with fewer is filled nowhere, and without a drum
+    stem nothing is (voted over masked bars, the notes the drums hide in
+    most of them were lost: İÇERİYE with noise as drums in every bar 563
+    notes for 786, without the drum stem 652). İÇERİYE: the drums sit -4 to
+    +4 dB of the piano in 38 bars and 14 to 56 dB under it in the other 22;
+    Basic Pitch read 6-10 piano notes a bar under the drums and 17-31
+    without them. Voted over those 22 (12 and 9 repeats left after the
+    chroma check), the pattern holds 29 of the 30 notes of a consensus made
+    by hand over 17 of them, none other (the one missing in 5 of 12).
+
+    Guards, from synthetic songs where a first version went wrong: a 2-bar
+    figure whose chord moves every 8 bars read period 2 (notes 0.71 alike
+    at 2 bars) and filled every bar with both chords; periods up to 16 bars
+    are tried (song_period picks 16 there: its bars sound alike, those 2
+    apart across a chord change do not) and a note in exactly half the
+    repeats is not kept when the other half plays another on its 16th
+    (_pattern). A bar is filled only when the loop holds more of the notes
+    heard there than it leaves out (_unexplained), not by chroma alone
+    (bars in one key sound 0.85-0.91 alike); and the stem is one loop only
+    when min_share of the bars that play are filled (Am stabs under a
+    melody that never repeats: period 1, 1 bar of 32 passed the chroma
+    check and got 6 wrong notes). İÇERİYE: 58 of 60 bars filled, each
+    leaving out fewer of its notes than the loop holds.
 
     A bar plays when its level is within gate_db of the median bar's (as
     vote's level check), and plays the loop when its chroma per 16th
@@ -552,14 +590,29 @@ def consensus(notes: list[dict], grid: Grid, x: np.ndarray, masker: np.ndarray |
     plays = [b for b in range(n_bars) if level[b] >= max(np.median(level) - gate_db, SILENT_DB)]
     if not plays:
         return None, report
-    clean = set(plays)
-    if masker is not None:
-        over = bar_levels(masker, grid, n_bars) - level
-        clean = {b for b in plays if over[b] <= np.median(over[plays]) - clean_db}
+    if masker is None:  # which bars the drums hide notes in is not known: a vote could thin every bar
+        report["why_none"] = "no drum stem to tell the unmasked bars by"
+        return None, report
+    # unmasked: the drums clean_db further under the stem than in its most masked bar, or 2 x clean_db
+    # under it whatever the rest (a song whose drums stop for most of it; one without drums)
+    over = bar_levels(masker, grid, n_bars) - level
+    clean = {b for b in plays if over[b] <= max(over[plays].max() - clean_db, -2 * clean_db)}
+
     def voting(k: int) -> list[int]:
         at = [b for b in plays if position[b] == k]
         quiet = [b for b in at if b in clean]
         return quiet if len(quiet) >= min_reps else at
+
+    agree: dict[int, bool] = {}  # per place: min_reps of its voting bars sound alike
+
+    def settle() -> dict[int, list[int]]:
+        """Each place's voting bars, those that play something else left out."""
+        out = {k: voting(k) for k in range(period)}
+        for k in range(period):
+            kept = [b for b in out[k] if match(b, k, out) >= min_match]
+            out[k] = kept if len(kept) >= min_reps else out[k]
+            agree[k] = len(kept) >= min_reps
+        return out
 
     def placed(alike) -> dict[int, int]:
         """Each bar's place: by its number, unless another sounds alike
@@ -568,11 +621,12 @@ def consensus(notes: list[dict], grid: Grid, x: np.ndarray, masker: np.ndarray |
         for b in plays:
             by_number = b % period
             best = max(range(period), key=lambda k: alike(b, k))
-            out[b] = best if alike(b, best) >= alike(b, by_number) + phase_margin else by_number
+            moves = alike(b, best) >= max(alike(b, by_number) + phase_margin, min_match)  # to a place it plays
+            out[b] = best if moves else by_number
         return out
 
-    def match(b: int, k: int) -> float:
-        others = [c for c in reps[k] if c != b]
+    def match(b: int, k: int, among: dict | None = None) -> float:
+        others = [c for c in (among if among is not None else reps)[k] if c != b]
         return _cos(chroma[b], chroma[others].mean(axis=0)) if others else 0.0
     # a section can come back on another bar of the loop: the places are seeded by consecutive bars of the
     # first unmasked run (a loop's bars in order), then each bar goes where it sounds alike, until none moves
@@ -580,22 +634,29 @@ def consensus(notes: list[dict], grid: Grid, x: np.ndarray, masker: np.ndarray |
     seeds = {k: anchor + (k - anchor) % period for k in range(period)}
     position = placed(lambda b, k: _cos(chroma[b], chroma[seeds[k]]) if seeds[k] < n_bars else 0.0)
     for _ in range(4):
-        reps = {k: voting(k) for k in range(period)}
-        for k in range(period):  # the repeats that play something else do not vote
-            kept = [b for b in reps[k] if match(b, k) >= min_match]
-            reps[k] = kept if len(kept) >= 2 else reps[k]
+        reps = settle()
         moved = placed(match)
         if moved == position:
             break
         position = moved
-    patterns = {k: _pattern(by_bar, grid, reps[k]) for k in range(period)}
+    reps = settle()  # the voting bars of the places kept (also when the passes ran out)
+    # a place votes only with min_reps unmasked repeats that play the loop: voted over masked bars, the notes
+    # the drums hide in most of them are lost (İÇERİYE with drums in every bar: 563 notes for the 786 heard)
+    votes = {k: agree[k] and all(b in clean for b in reps[k]) for k in range(period)}
+    patterns ={k: _pattern(by_bar, grid, reps[k]) if votes[k] else [] for k in range(period)}
     scores = {b: round(match(b, position[b]), 3) for b in plays}
-    filled = [b for b in plays if scores[b] >= min_match and len(reps[position[b]]) >= 2]
+    unexplained = {b: _unexplained(by_bar.get(b, []), patterns[position[b]], grid, b) for b in plays}
     classes = {p["pitch"] % 12 for k in patterns for p in patterns[k]}
-    lead = {b: _lead(by_bar.get(b, []), patterns[position[b]], grid, b, classes, level_of, gate_db) for b in filled}
+    lead = {b: _lead(unexplained[b], by_bar.get(b, []), patterns[position[b]], grid, b, classes, level_of,
+                     gate_db) for b in plays if patterns[position[b]]}
+    # a bar plays the loop when it sounds like it and the loop holds more of what was heard there than it
+    # leaves out (a line over it aside): chroma alone is high between any bars in one key (the vocal's 0.85-0.91)
+    filled = [b for b in plays if patterns[position[b]] and scores[b] >= min_match
+              and len(unexplained[b]) - len(lead[b]) < len(patterns[position[b]])]
+    lead = {b: lead[b] for b in filled}
     report.update({
         "period_bars": period,
-        "repeats": [[b + 1 for b in reps[k]] for k in range(period)],
+        "repeats": [[b + 1 for b in reps[k]] if votes[k] else [] for k in range(period)],
         "pattern": [[{k2: (round(v, 4) if isinstance(v, float) else v) for k2, v in p.items()}
                      for p in patterns[k]] for k in range(period)],
         "filled": [b + 1 for b in filled],
@@ -605,9 +666,12 @@ def consensus(notes: list[dict], grid: Grid, x: np.ndarray, masker: np.ndarray |
         "off_phase": [b + 1 for b in plays if position[b] != b % period],
         "lead": {str(b + 1): len(v) for b, v in lead.items() if v},
         "min_match": min_match})
-    if not filled or not any(patterns.values()):
+    if len(filled) < min_share * len(plays):
+        report["why_none"] = (f"{len(filled)} of the {len(plays)} bars that play are the loop's "
+                              f"(under {min_share:.0%})")
         return None, report
-    out = [n for b, ns in by_bar.items() if b not in filled for n in ns]
+    own = bar_notes(keep, grid) if keep is not None else by_bar
+    out = [n for b, ns in own.items() if b not in filled for n in ns]
     for b in filled:
         start = grid.phase + b * grid.bar
         out += [{**n, "voted": "lead"} for n in lead[b]]
@@ -850,17 +914,20 @@ def _rows(notes: list[dict], meter, grid: Grid, tuning: float, snap_ms: float | 
 
 
 def stem_loop(raw: list[dict], x: np.ndarray, grid: Grid, tuning: float = 0.0, snap_ms: float | None = None,
-              masker: np.ndarray | None = None) -> dict | None:
+              masker: np.ndarray | None = None, kept: list[dict] | None = None) -> dict | None:
     """The stem as one loop through the song (consensus), from the worker's
     raw notes (before the per-section vote): melodic.json's "loop", whose
-    notes plan plays instead of the transcription's. None where the notes
-    have no period."""
+    notes plan plays instead of the transcription's. kept: the stem's notes
+    as melodic.json has them (stem_notes', voted per section), which the
+    bars the loop does not fill keep. None where the notes have no period."""
     notes = [{"t": n["start_s"], "end": n["end_s"], "pitch": n["midi"], "amplitude": n["amplitude"],
               "onset": n.get("onset", 0.0), "bend": n.get("bend", [])} for n in raw]
     if not notes:
         return None
     meter = level_meter(x, tuning)
-    looped, report = consensus(notes, grid, x, masker, level_of=meter)
+    own = [{"t": n["t"], "end": n["end"], "pitch": n["pitch"], "amplitude": n["amplitude"], "onset": n["onset"],
+            "bend": n.get("bend", []), **({"voted": n["voted"]} if n.get("voted") else {})} for n in kept or []]
+    looped, report = consensus(notes, grid, x, masker, level_of=meter, keep=own if kept is not None else None)
     if looped is None:
         return {**report, "notes": []}
     return {**report, "notes": _rows(looped, meter, grid, tuning, snap_ms)}
@@ -890,7 +957,7 @@ def build(analysis: dict, transcribed: dict[str, dict], audio: dict[str, np.ndar
                               "chord_preset": [{"t": n["start_s"], "end": n["end_s"], "pitch": n["midi"],
                                                 "amplitude": n["amplitude"]} for n in t["notes"].get("chord", [])]}
         if voting and stem in LOOP_STEMS:
-            loop = stem_loop(t["notes"]["melodic"], audio[stem], grid, st, snap_ms, masker)
+            loop = stem_loop(t["notes"]["melodic"], audio[stem], grid, st, snap_ms, masker, kept=notes)
             if loop is not None:
                 out["stems"][stem]["loop"] = loop
     used = [s for s in CHORD_STEMS if s in note_pgs]

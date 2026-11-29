@@ -197,7 +197,7 @@ Each step is described in [01](01-pipeline.md), the 808 voice in [05](05-808-syn
 
 - **bass808.json**: the 808's template and its notes.
   - The template: `hz`, `midi`, `root_midi`, `tuning_cents`; `method`, how its settled pitch was read (`qifft_<from>_<to>ms`, the QIFFT of the sustain, `_falling` where the drop still falls there; `drop_fit`, the asymptote of its fitted drop; `qifft_tail`, the QIFFT of its last 300 ms; `notes_<from>_<to>ms`, read on the notes that reach past it); the onsets it was learnt from; its pitch curve.
-- **melodic.json**: per tonal stem, the notes (pitch, cents, beats, velocity) and the stem's tuning, and the chord segments. `basicpitch/` keeps the model's notes and posteriorgrams.
+- **melodic.json**: per tonal stem, the notes (pitch, cents, beats, velocity) and the stem's tuning, and the chord segments. Where other, piano or guitar plays one loop all song, its `loop` (period, pattern, filled and kept bars, and the notes plan plays instead); per stem a held layer under it in `sustained` (its bars, notes and sound, on a track of its own in the plan). `basicpitch/` keeps the model's notes and posteriorgrams.
 - **matches.json**, per template:
   - `role`, `matched_in_band`, `same_as`;
   - `search`: `speckle` or `semitones`;
