@@ -67,9 +67,12 @@ SNARE_MID = 0.15  # a "hat" on a hat that adds this share from 150 to 1500 Hz be
 COHIT = 0.8  # a "hat" with this share of its hits on a hat candidate's is read beyond that hat (heard_role)
 STEP_GAP = 0.1  # hits this much nearer their own steps' average than the others': two sounds (steps_apart)
 STEP_BANDS = ("snare",)  # where a place's group is split by step (steps_apart)
-# a "snare" with under this share of its hits on a beat other than the bar's first is a perc (heard_role):
-# İÇERİYE's perc plays only the 16th before the bar (0 of 19), every dev-suite snare 1.0
+# a "snare" with under this share of its hits on a beat is a perc (heard_role): İÇERİYE's perc plays only
+# the 16th before the bar (0 of 19), every dev-suite snare 1.0
 OFF_BEAT = 0.25
+# a "hat" that plays this many hits a bar or more (in the bars it plays) is a hat, dark or not (heard_role):
+# a closed hat on 8ths plays 8, İÇERİYE's perc 1
+HAT_PER_BAR = 4
 # a layer on a snare's hits that adds under this share from 150 to 400 Hz beyond that snare is a clap
 # (clap_layers): Trap Kit one-shots alone hold 0.00-0.01 there (quartiles) as claps, 0.04-0.34 as snares;
 # İÇERİYE's clap 0.01
@@ -180,14 +183,22 @@ def _added(x: np.ndarray, starts, gap_ms: float = 10, span_ms: float = 60) -> tu
 
 
 def on_beats(grid: Grid, starts) -> float:
-    """The share of starts (samples) on a beat of the bar other than its
-    first: a quarter note, in 6/8 and 12/8 a dotted quarter (an eighth in
-    other meters of eighths)."""
+    """The share of starts (samples) on a beat: a quarter note, in 6/8 and
+    12/8 a dotted quarter (an eighth in other meters of eighths). The bar's
+    first beat counts too: a half-time snare on beat 3 is on beat 1 where
+    the bar line is read half a bar off."""
     if not len(starts):
         return 0.0
     per_beat = 6 if grid.beat_unit == 8 and grid.beats_per_bar % 3 == 0 else 16 // grid.beat_unit
     slot = grid.step_in_bar(np.asarray(starts) / SR)
-    return float(np.mean((slot % per_beat == 0) & (slot != 0)))
+    return float(np.mean(slot % per_beat == 0))
+
+
+def per_bar(grid: Grid, starts) -> float:
+    """Hits (starts, samples) a bar, in the bars they play in."""
+    if not len(starts):
+        return 0.0
+    return len(starts) / len(np.unique(grid.bar_of(np.asarray(starts) / SR)))
 
 
 def heard_role(x: np.ndarray, g: Group, hats: list[Group] = (), grid: Grid | None = None) -> str:
@@ -197,11 +208,12 @@ def heard_role(x: np.ndarray, g: Group, hats: list[Group] = (), grid: Grid | Non
     of its hits within SAME_MS of theirs) is read beyond that hat: the
     median spectrum its hits add less the median that hat adds where it
     plays alone. If SNARE_MID or more of that lies from 150 to 1500 Hz,
-    where a hat adds nothing, it is a snare; else it stays a hat. A "hat"
-    on no hat that adds more from 1.5 to 5 kHz than above 5 kHz is no hat:
-    a snare. Then, with the grid, a snare with under OFF_BEAT of its hits on
-    a beat other than the bar's first (on_beats) is a perc: snares and
-    claps hold the backbeat, percs play between the beats.
+    where a hat adds nothing, it is a snare; else it stays a hat. With the
+    grid, a "hat" on no hat that plays under HAT_PER_BAR hits a bar (in the
+    bars it plays) and whose median added spectrum holds more from 1.5 to 5
+    kHz than above 5 kHz is no hat: a snare. Then a snare with under
+    OFF_BEAT of its hits on a beat (on_beats) is a perc: snares and claps
+    hold the beats, percs play between them.
 
     İÇERİYE's backbeat snare (74 hits, every one on a hat) added 0.66 above
     5 kHz, so the energy called it a hat, the library named nothing (perc,
@@ -218,24 +230,26 @@ def heard_role(x: np.ndarray, g: Group, hats: list[Group] = (), grid: Grid | Non
     the energy's role: 20 of 30 snares agree, against 25 by the rule
     before. It undoes the hat's masking; it does not tell a snare from a perc,
     which the energy cannot either: where it plays does. İÇERİYE's perc (19
-    hits, all on the 16th before the bar, 0.65 of what it adds from 1.5 to 5
-    kHz against 0.31 above) was a hat; it is a perc now. The same Trap Kit
-    percs two a bar between the beats (on 16ths 3, 7, 11 or 15, hat on
-    8ths, snare on 2 and 4, gains 0.3 / 0.6): 22 / 28 of 40 were called
+    hits, all on the 16th before the bar; its hits' median share above 5
+    kHz 0.38, so the energy said hat, but its median added spectrum 0.65
+    from 1.5 to 5 kHz against 0.31 above) was a hat; it is a perc now. A
+    dark hat (2-8 kHz, no other hat) on 8ths or 16ths stays a hat. The
+    same Trap Kit percs two a bar between the beats (on 16ths 3, 7, 11 or
+    15, hat on 8ths, snare on 2 and 4, gains 0.3 / 0.6): 22 / 28 of 40 were called
     snares and none a perc, now 24 / 28 percs (the rest stay hats, 15 /
-    10, and kicks); closed hats 40 / 40 hats before, 39 / 39 now, open hats
+    10, and kicks); closed hats 40 / 40 hats before and now, open hats
     40 / 40 both; snares and claps on 2 and 4 keep their roles. Every
     dev-suite template keeps its role. discover() keeps the energy guess for
     where a sound starts and for which candidates are one sound (explains,
     unlocked); only the reported role changes."""
-    role = _heard(x, g, hats)
+    role = _heard(x, g, hats, grid)
     if role == "snare" and grid is not None:
         mine = [s - lag for s, lag, *_ in g.members]
         return "perc" if on_beats(grid, mine) < OFF_BEAT else role
     return role
 
 
-def _heard(x: np.ndarray, g: Group, hats: list[Group]) -> str:
+def _heard(x: np.ndarray, g: Group, hats: list[Group], grid: Grid | None = None) -> str:
     """heard_role without the beat: kick, snare or hat."""
     role = new_energy_role(x, g)[0]
     if role != "hat":
@@ -254,8 +268,11 @@ def _heard(x: np.ndarray, g: Group, hats: list[Group]) -> str:
     if not len(a):
         return role
     if best is None:
-        # on no hat: a "hat" that adds more from 1.5 to 5 kHz than above 5 kHz is none (every dev-suite hat
-        # 0.00-0.03 against 0.85-1.00; İÇERİYE's perc 0.65 against 0.31)
+        # on no hat: a "hat" of few hits a bar whose median added spectrum holds more from 1.5 to 5 kHz than
+        # above 5 kHz is none (every dev-suite hat 0.00-0.03 against 0.85-1.00; İÇERİYE's perc 0.65 against
+        # 0.31). A hat on 8ths or 16ths stays one however dark: it would be a snare, then the backbone
+        if grid is None or per_bar(grid, mine) >= HAT_PER_BAR:
+            return role
         added = np.median(a, axis=0)
         return "snare" if added[(f >= 1500) & (f < 5000)].sum() > added[f >= 5000].sum() else role
     h, _ = _added(x, best[1])

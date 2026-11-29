@@ -550,19 +550,21 @@ def _layered_beat():
 
 
 def test_a_sound_between_the_beats_is_a_perc():
-    """İÇERİYE's perc (19 hits, every one on the 16th before the bar) added
-    0.38 of its energy above 5 kHz, so the energy called it a hat, though
-    0.65 of it lies from 1.5 to 5 kHz (a hat: under 0.03); a perc a snare's
-    energy would be called a snare. Snares and claps hold the backbeat;
-    a "snare" with under a quarter of its hits on a beat (other than the
-    bar's first) is a perc, and a "hat" on no hat that adds more under 5
-    kHz than above is none. The snare, the clap layer, the hat and the kick
-    keep their roles; without the grid the beat is not read."""
+    """İÇERİYE's perc (19 hits, every one on the 16th before the bar): its
+    hits' median share above 5 kHz was 0.38, so the energy called it a hat,
+    though its median added spectrum holds 0.65 from 1.5 to 5 kHz against
+    0.31 above (a hat: under 0.03 against 0.85 or more); a perc a snare's
+    energy would be called a snare. Snares and claps hold the beats; a
+    "snare" with under a quarter of its hits on a beat is a perc, and a
+    "hat" on no hat, of few hits a bar, whose median added spectrum holds
+    more from 1.5 to 5 kHz than above 5 kHz is none. The snare, the clap
+    layer, the hat and the kick keep their roles; without the grid the
+    beat is not read."""
     from refdissect.detect import heard_role, new_energy_role, on_beats
     x, at, grid = _layered_beat()
     G = {k: Group(members=[(a, 0, 1., 1., 1.) for a in v]) for k, v in at.items()}
     assert new_energy_role(x, G["shaker"])[0] == "hat" and new_energy_role(x, G["perc"])[0] == "snare"
-    assert on_beats(grid, at["perc"]) == 0 and on_beats(grid, at["snare"]) == 1 and on_beats(grid, at["hat"]) == 0.375
+    assert on_beats(grid, at["perc"]) == 0 and on_beats(grid, at["snare"]) == 1 and on_beats(grid, at["hat"]) == 0.5
     roles = {k: heard_role(x, g, [G["hat"]] if k != "hat" else [], grid) for k, g in G.items()}
     assert roles == {"kick": "kick", "hat": "hat", "snare": "snare", "clap": "snare", "perc": "perc",
                      "shaker": "perc"}
@@ -589,3 +591,51 @@ def test_a_layer_on_the_snare_without_its_body_is_a_clap():
     for a in at["clap"]:
         y[a:a + len(body)] += 0.5 * body
     assert clap_layers(y, tps) == {}
+
+
+@pytest.mark.parametrize("every", [2, 1])
+def test_a_dark_hat_on_8ths_or_16ths_stays_a_hat(every):
+    """A single hat from 2 to 8 kHz (no other hat), on every 8th or 16th
+    of a beat with a kick and a snare on 2 and 4, holds more from 1.5 to 5
+    kHz than above 5 kHz, as İÇERİYE's perc does; read as no hat it was a
+    snare on 8ths (one that could become the plan's backbone) and a perc on
+    16ths. It plays 8 or 16 hits a bar, the perc 1: a hat."""
+    from refdissect.detect import heard_role, new_energy_role
+    from refdissect.grid import Grid
+    sounds = {"kick": burst(1, 300, 30, 2000, 120, tone_hz=55.0), "snare": burst(8, 250, 150, 9000, 60, tone_hz=190.0),
+              "hat": burst(3, 80, 2000, 8000, 15)}
+    where = {"kick": ((0, 10), 0.8), "snare": ((4, 12), 0.6), "hat": (range(0, 16, every), 0.5)}
+    step = 60 / 100 / 4
+    x = np.random.default_rng(9).standard_normal(int(14 * SR)).astype(np.float32) * 0.003
+    at = {k: [] for k in sounds}
+    for b in range(5):
+        for s in range(16):
+            a = int(round((0.03 + (b * 16 + s) * step) * SR))
+            for name, (steps, level) in where.items():
+                if s in steps:
+                    x[a:a + len(sounds[name])] += level * sounds[name]
+                    at[name].append(a)
+    hat = Group(members=[(a, 0, 1., 1., 1.) for a in at["hat"]])
+    assert new_energy_role(x, hat)[0] == "hat"
+    assert heard_role(x, hat, [], Grid(100.0, 0.03, 4, 4)) == "hat"
+
+
+def test_a_half_time_snare_stays_a_snare_with_the_bar_line_half_a_bar_off():
+    """A half-time snare on beat 3: with the bar line where it is, every hit
+    is on a beat; read half a bar off, every hit is on beat 1, which the
+    beat share once left out: the snare became a perc, no backbone, and
+    the plan dropped it. Any beat counts now."""
+    from refdissect.detect import heard_role, on_beats
+    from refdissect.grid import Grid
+    x, at, grid = _layered_beat()
+    step = 60 / 100 / 4
+    half = Grid(100.0, 0.03 + 8 * step, 4, 4)
+    snare = [a + int(round(4 * step * SR)) for a in at["snare"][::2]]  # beat 3 of each bar
+    y = x.copy()
+    body = burst(8, 250, 150, 9000, 60, tone_hz=190.0)
+    for a in snare:
+        y[a:a + len(body)] += 0.6 * body
+    g = Group(members=[(a, 0, 1., 1., 1.) for a in snare])
+    hats = [Group(members=[(a, 0, 1., 1., 1.) for a in at["hat"]])]
+    assert on_beats(grid, snare) == 1.0 and on_beats(half, snare) == 1.0
+    assert heard_role(y, g, hats, grid) == "snare" and heard_role(y, g, hats, half) == "snare"

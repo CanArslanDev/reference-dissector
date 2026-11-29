@@ -243,6 +243,8 @@ def analyze(stems_dir: str | Path, work: str | Path, bpm_range=(100.0, 180.0), l
             guess = f"a view of {tp.same_sound_as}"
         elif det.ROLE_BAND.get(tp.role) == tp.band:
             guess = f"looks like a {tp.role}"
+        elif tp.role in ("perc", "clap"):
+            guess = f"heard as a {tp.role} (where it plays, or on a snare); match decides"
         else:
             guess = f"its energy guesses {tp.role}; match decides"
         log(f"  {tp.name:8s} ({tp.band} band, {guess}) {tp.hits:3d} hits in the template, "

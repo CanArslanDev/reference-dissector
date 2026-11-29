@@ -666,6 +666,8 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
             continue
         role = PAD_FAMILY.get(m["role"], m["role"])
         role = role if role in PADS else "perc"
+        # a clap plays on a snare pad but keeps its role on the pad (as the analysis reports it, and evaluate scores)
+        pad_role = m["role"] if m["role"] in PAD_FAMILY else role
         seen = np.array(struck.get(m["role"], []))  # a clap on a snare pad is not the snare seen again
         if len(seen) and all(np.min(np.abs(seen - _attack_at(e, info))) <= SAME_MS / 1000 for e in hits):
             continue  # every hit is a kick (snare) the backbone plays: that sound seen again
@@ -684,11 +686,12 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
             used[role] += 1
             best = m["top"][0]
             pads[str(note)] = {"template": name, "path": best["path"], **pad_pitch(best), "vol_vel": VOL_VEL,
-                               "ncc": best["ncc"], "verdict": m["verdict"], "role": role}
+                               "ncc": best["ncc"], "verdict": m["verdict"], "role": pad_role}
         elif own_sounds and own_sounds.get(name):
             # its role is a guess the library did not confirm: no hat pad, which a choke group could cut
             role = PAD_FAMILY.get(m["role"], m["role"])
             role = role if role in ("kick", "snare") else "perc"
+            pad_role = m["role"] if m["role"] in PAD_FAMILY else role
             if used[role] >= len(PADS[role]):
                 leave_out(name, info, m, "pads full")
                 continue
@@ -696,7 +699,7 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
             used[role] += 1
             pads[str(note)] = {"template": name, "path": str(own_sounds[name]), "transpose": 0, "detune_cents": 0,
                                "vol_vel": VOL_VEL, "ncc": None, "verdict": "own sound (its template in the stem)",
-                               "role": role}
+                               "role": pad_role}
         else:  # nothing in the library is close: left out rather than played wrong, and said so
             leave_out(name, info, m, "no close match")
             continue

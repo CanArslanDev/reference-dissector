@@ -1141,7 +1141,9 @@ def test_a_clap_layer_plays_on_a_snare_pad(tmp_path):
     """A clap (detect.clap_layers: a layer on the backbone snare's hits) is
     of the snare's family: with its own sound it takes the next snare pad,
     40, not a perc pad, and plays its hits though the snare plays them too.
-    A snare there is the backbone's sound seen again and plays nothing."""
+    The pad keeps the role clap, as the analysis reports it, so the plan's
+    estimate scores it as one. A snare there is the backbone's sound seen
+    again and plays nothing."""
     hits = [2.0 * k + 0.5 for k in range(16)]
     analysis, matches, synth = _bars(tmp_path, hits, {"found": "grid"}, {"role": "snare", "verdict": "same sample"})
     analysis["templates"]["sound_2"] = {"detected_hits": 8, "clean": 1.0, "found": "grid"}
@@ -1152,7 +1154,10 @@ def test_a_clap_layer_plays_on_a_snare_pad(tmp_path):
     sf.write(own, np.random.default_rng(3).standard_normal(SR // 4) * 0.3, SR)
     drums = make_plan(analysis, matches, synth, tmp_path, own_sounds={"sound_2": str(own)})["tracks"]["drums"]
     assert {k: p["template"] for k, p in drums["pads"].items()} == {"38": "sound_1", "40": "sound_2"}
-    assert drums["pads"]["40"]["role"] == "snare" and sum(n["pitch"] == 40 for n in drums["notes"]) == 8
+    assert drums["pads"]["40"]["role"] == "clap" and sum(n["pitch"] == 40 for n in drums["notes"]) == 8
+    from refdissect.evaluate import estimate_from_plan
+    plan = make_plan(analysis, matches, synth, tmp_path, own_sounds={"sound_2": str(own)})
+    assert estimate_from_plan(plan)["sounds"]["40"]["role"] == "clap"
     matches["sound_2"]["role"] = "snare"
     drums = make_plan(analysis, matches, synth, tmp_path, own_sounds={"sound_2": str(own)})["tracks"]["drums"]
     assert {k: p["template"] for k, p in drums["pads"].items()} == {"38": "sound_1"}
