@@ -470,12 +470,16 @@ def run(work: str | Path, stem: str = "other", out: str | Path | None = None, lo
     work = Path(work)
     a = json.loads((work / "analysis.json").read_text(encoding="utf-8"))
     given = None
+    layered = False
     if (work / "melodic.json").is_file():  # its transcribed notes: a layer held all song is looked for too
-        given = (json.loads((work / "melodic.json").read_text(encoding="utf-8")).get("stems", {}).get(stem)
-                 or {}).get("notes")
+        info = json.loads((work / "melodic.json").read_text(encoding="utf-8")).get("stems", {}).get(stem) or {}
+        # the melodic step read the stem as layers (pipeline._line): its notes are no longer the transcription, and
+        # its held notes in melodic.json are what that step left of them; this run leaves both as they are
+        layered = "layers" in info
+        given = None if layered else info.get("notes")
     res = layer(Path(a["source"]["stems"]) / f"{stem}.wav", a, notes=given,
                 short_out=work / "held" / f"{stem}.wav" if given is not None else None)
-    if (work / "melodic.json").is_file():
+    if (work / "melodic.json").is_file() and not layered:
         m = json.loads((work / "melodic.json").read_text(encoding="utf-8"))
         m.setdefault("sustained", {})[stem] = res
         (work / "melodic.json").write_text(json.dumps(m, indent=1, ensure_ascii=False), encoding="utf-8")
@@ -500,6 +504,9 @@ def run(work: str | Path, stem: str = "other", out: str | Path | None = None, lo
         mid.save(work / "midi" / f"{stem}_sustained_raw.mid")
     if not res["bars"]:
         res.pop("sound", None)
+    if layered:
+        log(f"{stem}: the melodic step read this stem as layers (a line, plucks): melodic.json is left as that "
+            f"step wrote it, and what follows is the layer read on its own, without the stem's notes")
     log(f"{stem}: sustained layer in bars {', '.join(f'{a_}-{b}' for a_, b in res['bars']) or 'none'}"
         f" ({len(res['notes'])} notes) -> {path}")
     return res

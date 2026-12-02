@@ -39,6 +39,8 @@
     refdissect sustained work/song --stem other      (a pad held under the piano: its bars, pitch per 16th, MIDI;
                                          or one held all song that the notes cut short (held.py);
                                          melodic runs it too, and plan builds it on a track of its own)
+    refdissect audition work/song --stem other --bars 1-4 --layers line
+                                         (the notes read from a stem, for the ear: the stem left, a plain tone right)
     refdissect timbre work/song --stem other --candidates a.wav b.wav
                                          (the stem's sound from the mix where it plays alone; renders ranked)
     refdissect timbre work/song --stem other --part held --render pad.wav strings.wav
@@ -465,6 +467,19 @@ def _sustained(a):
     run(a.work, a.stem, a.out, log=_say)
 
 
+def _audition(a):
+    from .audition import run
+    first, _, last = a.bars.partition("-")
+    try:
+        bars = (int(first), int(last or first))
+    except ValueError:
+        raise SystemExit(f"--bars {a.bars}: first-last, from 1 (1-4)") from None
+    try:
+        run(a.work, a.stem, bars, tuple(x for x in a.layers.split(",") if x), a.out, log=_say)
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
+
+
 def _gains(a):
     from .mixsim import gains_to_targets
     from .symmetric import load_stems
@@ -704,6 +719,15 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--stem", default="other")
     s.add_argument("--out", default=None, help="default: WORK/sustained_<stem>.json")
     s.set_defaults(run=_sustained)
+
+    s = sub.add_parser("audition", help="a stem's notes for the ear: the stem left, the notes as a plain tone "
+                                        "right (audition.py)")
+    s.add_argument("work")
+    s.add_argument("--stem", default="other")
+    s.add_argument("--bars", required=True, help="first-last, from 1: 1-4")
+    s.add_argument("--layers", default="line,sustained,notes", help="of line, sustained, notes (melodic.json's)")
+    s.add_argument("--out", default=None, help="default: WORK/audition")
+    s.set_defaults(run=_audition)
 
     s = sub.add_parser("mix-gains", help="the gain per recorded stem that reaches a target level")
     s.add_argument("stems", help="folder of recorded (post-fader) stems")

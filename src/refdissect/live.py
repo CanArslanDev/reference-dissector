@@ -120,14 +120,15 @@ LIVE_OFF = {"Snap": "Off"}
 # are built muted, so the reference stems still play as before
 MELODIC_INSTRUMENT = "Drift"
 SUSTAINED_KEY = "_sustained"  # a held layer's melodic track: "<stem>_sustained" (its MIDI: midi/<stem>_sustained.mid)
+LINE_KEY = "_line"  # the line over a layer held all song (lines.py): "<stem>_line"
 # The built tracks' names and their clips', by language (plan/blueprint/live-build --lang; English by default,
 # as every build before 2026-11-29 named them). Only names: the blueprint finds the 808's track by NAMES_808, and
 # a sampler build_from_blueprint reports as "<track> pad <note>" by its last word
 TRACK_NAMES = {
     "en": {"808": "808 (synth)", "drums": "Drums (library)", "drums_clip": "Drums", "notes": "{stem} (notes)",
-           "sustained": "{stem} (sustained)", "ref": "REF {stem}", "stems": {}},
+           "sustained": "{stem} (sustained)", "line": "{stem} (line)", "ref": "REF {stem}", "stems": {}},
     "tr": {"808": "808", "drums": "Davul", "drums_clip": "Davul", "notes": "{stem} (nota)",
-           "sustained": "{stem} (uzun ses)", "ref": "Referans {stem}",
+           "sustained": "{stem} (uzun ses)", "line": "{stem} (melodi)", "ref": "Referans {stem}",
            "stems": {"drums": "Davul", "bass": "Bas", "other": "Diğer", "piano": "Piyano", "guitar": "Gitar",
                      "vocals": "Vokal"}},
 }
@@ -564,7 +565,9 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
     track of its own, "<stem>_sustained" (SUSTAINED_KEY), with its bars,
     its sound (describe's harmonics, side over mid, vibrato) and a hint in
     a line; the stem's notes that are that layer again (sustained.doubled)
-    leave the stem's track (to_sustained: how many). The plan
+    leave the stem's track (to_sustained: how many); the line read over a
+    layer held all song (the stem's "line": lines.py) gets "<stem>_line"
+    (LINE_KEY). The plan
     carries the grid's meter (beats_per_bar, beat_unit), which the build
     sets as Live's time signature, and lasts whole bars of it. With chokes
     (off by default: on the suite it moved producer-1 alone, its open hat
@@ -764,6 +767,11 @@ def make_plan(analysis: dict, matches: dict, synth: dict | None, stems_dir: str 
                                                               "cents": info.get("tuning_cents", 0),
                                                               "notes": no_overlaps(notes, None),
                                                               **({"to_sustained": len(drop)} if drop else {})}
+        line = ((info or {}).get("line") or {}).get("notes")
+        if line:  # the one voice over a layer held all song (lines.read), on a track of its own
+            plan["tracks"].setdefault("melodic", {})[stem + LINE_KEY] = {
+                "instrument": MELODIC_INSTRUMENT, "cents": info.get("tuning_cents", 0),
+                "notes": no_overlaps([{k: n[k] for k in keys} for n in line], None), "stem": stem, "layer": "line"}
         if stem in held:
             layer = held[stem]
             plan["tracks"].setdefault("melodic", {})[stem + SUSTAINED_KEY] = {

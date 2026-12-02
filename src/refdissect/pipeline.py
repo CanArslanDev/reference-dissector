@@ -851,6 +851,7 @@ def melodic(work: str | Path, stems_dir: str | Path | None = None, min_hz: float
     found = sustained(analysis, stems_dir, log, notes={s: i["notes"] for s, i in out["stems"].items()},
                       under_mix=_under_mix(stems_dir, audio), held_dir=work / "held")
     again = [s for s, f in found.items() if f.get("mode") == "through" and f.get("short") and s in transcribed]
+    whole = {s: (audio[s], transcribed[s].get("time_scale", 1.0)) for s in again}
     if again:
         run2 = transcribe([Path(found[s]["short"]) for s in again], work / "basicpitch_short", PRESETS,
                           {s: files[s] for s in again})
@@ -864,6 +865,14 @@ def melodic(work: str | Path, stems_dir: str | Path | None = None, min_hz: float
             out["stems"][s] = {**rebuilt["stems"][s], "from": "short", "notes_whole_stem": before}
             log(f"  {s:7s} transcribed again without its held part: {before} -> {len(out['stems'][s]['notes'])} "
                 f"notes")
+    # the one voice over such a layer, read from the bars that repeat it (lines.py), on a track of its own: its
+    # fragments leave the stem's notes and the held ones, and so do the held notes of a pitch not held all song
+    for s in again:
+        if s in pgs:
+            with np.load(run["stems"][s]["posteriorgram"]) as z:
+                onsets = z["onset"].astype(np.float32) if "onset" in z else None
+            _line(out, found, s, analysis, *whole[s], pgs[s], tunings[s], snap_ms, log, onsets=onsets,
+                  vocal=audio.get("vocals"))
     floor_from = "808" if top is not None else ("parameter" if min_hz else None)
     out["source"] = {"stems": str(stems_dir), "model": run["model"], "backend": run["backend"],
                      "python": run["python"], "settings": {"presets": PRESETS, "files": files},
@@ -886,6 +895,8 @@ def melodic(work: str | Path, stems_dir: str | Path | None = None, min_hz: float
                 + (f" ({_bar_runs([int(b) for b in loop['lead']])}: {sum(loop['lead'].values())} notes)"
                    if loop["lead"] else "")
                 + f": {len(loop['notes'])} notes for plan")
+        elif loop and info.get("from") == "plucks":
+            log(f"  {s:7s} plan plays the plucks (the loop was voted from the notes they replace)")
         elif loop:
             log(f"  {s:7s} not one loop through the song (note similarity {loop['similarity']}"
                 + (f"; period {loop['period_bars']} bars" if loop["period_bars"] else "")
@@ -896,6 +907,71 @@ def melodic(work: str | Path, stems_dir: str | Path | None = None, min_hz: float
     out["sustained"] = found
     _save(work / "melodic.json", out)
     return out
+
+
+def _line(out: dict, found: dict, stem: str, analysis: dict, x: np.ndarray, time_scale: float, pg: np.ndarray,
+          tuning_st: float, snap_ms: float | None, log=print, onsets: np.ndarray | None = None,
+          vocal: np.ndarray | None = None) -> None:
+    """A stem that holds a layer all song (out's stems[stem]; found: its
+    sustained layers), read as its layers (lines.py): melodic.json's "line"
+    (the one voice over the held layer, kept where it is heard without the
+    vocal: `vocal`, its stem), whose fragments leave the stem's notes and
+    the held ones (lines.fragments), as do the held notes of a pitch not
+    held all song (not_held); and, with the worker's onset posterior
+    (`onsets`), the stem's notes are the plucks the bars that repeat them
+    show (lines.plucks) instead of the notes transcribed from what the held
+    part leaves, where any are read (with none the transcribed ones stay).
+    What was done is in the stem's "layers". MUAMMA, the transcribed: 0.02 of the cells of the lead and the
+    arpeggio at precision 0.30, and with the line 29 cells in 4 bars of a
+    verse where the listener hears no note (none so)."""
+    from . import lines
+    from . import melodic as mel
+    g = analysis["grid"]
+    grid = Grid(g["bpm"], g["phase"], g.get("beats_per_bar", 4), g.get("beat_unit", 4))
+    n_bars = int(np.ceil(max(0.0, len(x) / SR - grid.phase) / grid.bar))  # those that start in the audio
+    clear = lines.clear_bars(vocal, SR, grid, n_bars) if vocal is not None else None
+    read_ = lines.read(pg, grid, n_bars, time_scale, clear)
+    meter = mel.level_meter(x, tuning_st)
+    rows = mel._rows(read_["notes"], meter, grid, tuning_st, snap_ms)
+    info, held = out["stems"][stem], found[stem]
+    gone: dict[str, int] = {}
+    # the plucks take the transcribed notes' place only where some are read: with none, nothing says those are wrong
+    plucked = lines.plucks(onsets, grid, n_bars, read_["static"], time_scale) if onsets is not None else None
+    if plucked and plucked["notes"]:
+        info.update({"notes": mel._rows(plucked["notes"], meter, grid, tuning_st, snap_ms), "from": "plucks",
+                     "notes_transcribed": len(info["notes"]), "plucks": {"classes": plucked["classes"]}})
+        if info.get("loop"):
+            info["loop"]["notes"] = []  # voted from the notes this replaces
+    n_steps = n_bars * grid.steps_per_bar
+    for name, holder in (("notes", info), ("loop", info.get("loop") or {}), ("held", held)):
+        notes = holder.get("notes") or []
+        if name == "held":  # the held layer's own pitches are not the line's partials; the rest of it is not held
+            drop = set(lines.fragments(notes, rows, keep=read_["static"])) | set(lines.not_held(notes, n_steps))
+        else:
+            drop = set(lines.fragments(notes, rows))
+        if drop:
+            holder["notes"] = [n for i, n in enumerate(notes) if i not in drop]
+            gone[name] = len(drop)
+    if held.get("notes"):
+        held["notes"] = lines.joined(held["notes"])
+    info["layers"] = {"left_out": gone, "static": {str(k): v for k, v in read_["static"].items()}}
+    if rows:
+        info["line"] = {"notes": rows, "bars": read_["bars"], "classes": read_["classes"],
+                        "static": {str(k): v for k, v in read_["static"].items()}, "left_out": gone,
+                        "withheld": read_["withheld"]}
+        log(f"  {stem:7s} a line over its held layer: {len(rows)} notes in bars {_bar_runs(read_['bars'])}, read "
+            f"from {len(read_['classes'])} classes of bars that repeat ({sum(len(c) for c in read_['classes'])} "
+            f"bars)" + (f"; not kept in bars {_bar_runs(read_['withheld'])}: read only under the vocal, or in no "
+                        f"run of bars" if read_["withheld"] else ""))
+    held["left_to_line"] = gone.get("held", 0)
+    if gone.get("held"):
+        log(f"  {stem:7s} {gone['held']} of its held notes are the line's or of a pitch not held all song: left out")
+    if info.get("from") == "plucks":
+        log(f"  {stem:7s} its notes are the plucks its bars repeat: {len(info['notes'])} in bars "
+            f"{_bar_runs([b for c in plucked['classes'] for b in c])} (transcribed from what the held part leaves: "
+            f"{info['notes_transcribed']})")
+    elif plucked is not None:
+        log(f"  {stem:7s} no plucks that its bars repeat: its notes stay as transcribed")
 
 
 def _bar_runs(bars: list[int]) -> str:
