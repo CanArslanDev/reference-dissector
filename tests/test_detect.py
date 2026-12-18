@@ -1,5 +1,7 @@
 """The drum pipeline on a synthetic beat whose answer is known."""
 
+import itertools
+
 import numpy as np
 import pytest
 
@@ -43,3 +45,14 @@ def test_pitch_offset_is_a_circular_mean():
     off, _ = pitch_offset([24.45, 25.55])
     assert abs(abs(off) - 0.5) < 0.06
     assert pitch_offset([]) == (0.0, 0.0)
+
+
+def test_sections_named_past_z():
+    from refdissect.structure import section_names
+    names = list(itertools.islice(section_names(), 30))
+    assert names[:3] == ["A", "B", "C"] and names[25:28] == ["Z", "AA", "AB"]
+    # 30 runs of 2 bars, each with a sound of its own: more distinct sections than letters
+    rows = [{"bar": b + 1, "sounds": {f"s{b // 2}"}, "stems": set()} for b in range(60)]
+    secs = sections(rows)
+    assert len(secs) == 30 and len({s["name"] for s in secs}) == 30
+    assert secs[26]["name"] == "AA"

@@ -9,6 +9,10 @@ into their neighbor. On PIRAMIT this finds the bars without a snare
 
 from __future__ import annotations
 
+import itertools
+import string
+from collections.abc import Iterator
+
 import numpy as np
 
 from .audio import SR
@@ -42,6 +46,13 @@ def bar_activity(grid: Grid, n_bars: int, events: dict[str, list[dict]], notes_8
             if level > top + active_db:
                 rows[b]["stems"].add(name)
     return rows
+
+
+def section_names() -> Iterator[str]:
+    """A, B, ..., Z, then AA, AB, ...: a long song can have more than 26 distinct sections."""
+    for k in itertools.count(1):
+        for letters in itertools.product(string.ascii_uppercase, repeat=k):
+            yield "".join(letters)
 
 
 def sections(rows: list[dict], min_bars: int = 2, smooth: int = 3, use_stems: bool = False) -> list[dict]:
@@ -82,7 +93,7 @@ def sections(rows: list[dict], min_bars: int = 2, smooth: int = 3, use_stems: bo
             merged[-1][1] = run[1]
         else:
             merged.append(list(run))
-    letters = iter("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    letters = section_names()
     label: dict[tuple, str] = {}
     out = []
     for a, b, sig in merged:

@@ -89,6 +89,8 @@ def hit_levels(x: np.ndarray, times: list[float], lo: float, hi: float, window_m
 def role_offsets(levels: dict[str, dict]) -> dict[str, float]:
     """Each role's median hit level re the loudest role (0 dB), from hit_levels."""
     med = {k: v["median_db"] for k, v in levels.items() if v.get("median_db") is not None}
+    if not med:  # no role has a hit (a sketch without drums, say)
+        return {}
     top = max(med.values())
     return {k: round(v - top, 1) for k, v in med.items()}
 

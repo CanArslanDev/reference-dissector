@@ -139,3 +139,9 @@ def test_ab_file_and_mix(tmp_path):
     m = mix({"pad": quiet, "lead": loud}, {k: v["gain_db"] for k, v in g.items()})
     assert integrated_lufs(m["audio"], SR) == pytest.approx(-20 + 6.02, abs=0.2)  # two equal sines in phase
     assert mix({"x": loud}, {"x": 12})["clipped_samples"] > 0
+
+
+def test_role_offsets_without_hits():
+    from refdissect.groove import role_offsets
+    assert role_offsets({}) == {}
+    assert role_offsets({"kick": {"hits": 0, "median_db": None, "iqr_db": None}}) == {}
